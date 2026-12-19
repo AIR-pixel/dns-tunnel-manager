@@ -97,12 +97,7 @@ class Tunnel:
                 on_progress(stage, msg)
 
         if isinstance(n, bool) or not isinstance(n, int):
-            try:
-                if isinstance(n, bool):
-                    raise ValueError("隧道数不能为布尔值")
-                n = int(n)
-            except (TypeError, ValueError):
-                return False, "隧道数参数无效"
+            return False, "隧道数参数必须为严格整数（拒绝布尔值/浮点数/字符串）"
         if n < 1 or n > MAX_THREADS:
             return False, "隧道数 %d 超出允许范围 (1..%d)" % (n, MAX_THREADS)
         try:
@@ -114,14 +109,15 @@ class Tunnel:
             if expected_gen is not None and not self.guard.is_current(expected_gen):
                 return False, "操作已跳过（代际已更新）"
 
-            self.guard.next_generation()
-            if not self._stop_locked():
-                return False, "旧子进程未确认退出；已保留句柄记录，拒绝启动新实例"
-
+            # 无副作用的前置条件校验放在 _stop_locked() 之前，避免非法启动请求误停正在运行的隧道
             if not os.path.exists(CLIENT_EXE):
                 return False, "找不到 slipstream-client.exe"
             if not os.path.exists(CERT_FILE):
                 return False, "找不到 slipstream-cert.pem"
+
+            self.guard.next_generation()
+            if not self._stop_locked():
+                return False, "旧子进程未确认退出；已保留句柄记录，拒绝启动新实例"
 
             prog("start", "启动 %d 条隧道 (%s)" % (n, self.resolver))
 

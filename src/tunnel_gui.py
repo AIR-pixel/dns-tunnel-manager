@@ -40,6 +40,7 @@ class LifecycleState:
     STOPPING = "STOPPING"
     CLOSING = "CLOSING"
     CLOSED = "CLOSED"
+    ERROR = "ERROR"
 
 
 class App:
@@ -74,6 +75,8 @@ class App:
         self._closing = False
         self._closing_ev = threading.Event()
         self._destroyed = False
+        self._drain_timeout = 15.0
+        self._confirm_timeout = 300.0
         # 保存 (ResourceState, Ownership)，不把 UNKNOWN 折叠为 False。
         self._tun_state = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
 
@@ -105,7 +108,13 @@ class App:
             self._workers.add(t)
             if track_for_shutdown:
                 self._op_workers.add(t)
-        t.start()
+        try:
+            t.start()
+        except Exception:
+            with self._workers_lock:
+                self._workers.discard(t)
+                self._op_workers.discard(t)
+            raise
         return t
 
     def _post_ui(self, fn):
@@ -238,19 +247,23 @@ class App:
         if self._destroyed:
             return
         try:
-            while True:
+            while not self._destroyed:
                 m = self.q.get_nowait()
-                self.txt.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), m))
-                self.txt.see("end")
-                if int(self.txt.index("end-1c").split(".")[0]) > 1500:
-                    self.txt.delete("1.0", "500.0")
+                try:
+                    self.txt.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), m))
+                    self.txt.see("end")
+                    if int(self.txt.index("end-1c").split(".")[0]) > 1500:
+                        self.txt.delete("1.0", "500.0")
+                except tk.TclError:
+                    # 单个文本控件失效不直接中止主线程 _ui_q 消费与调度，仅在窗口已销毁时退出
+                    if self._destroyed:
+                        return
+                    break
         except queue.Empty:
             pass
-        except tk.TclError:
-            return
 
         try:
-            while True:
+            while not self._destroyed:
                 fn = self._ui_q.get_nowait()
                 try:
                     fn()
@@ -320,7 +333,13 @@ class App:
                         self.btn_bench.configure(state="normal")
                 self._post_ui(done)
 
-        self._spawn_worker(work, daemon=True)
+        try:
+            self._spawn_worker(work, daemon=True)
+        except Exception as e:
+            self._bench_busy = False
+            if not self._closing:
+                self.btn_bench.configure(state="normal")
+            self.log("[X] 启动 Resolver 测速线程失败: %s" % e)
 
     def _launch(self, n, banner, expected_gen=None):
         if self.busy or self._closing:
@@ -362,7 +381,12 @@ class App:
                 self._post_ui(finish)
                 self._wake()
 
-        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        try:
+            self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        except Exception as e:
+            self._lifecycle = LifecycleState.RUNNING if self.tunnel.running() else LifecycleState.IDLE
+            self._set_busy(False)
+            self.log("[X] 启动隧道工作线程失败: %s" % e)
 
     def on_start(self):
         self._launch(self._get_route_count(), "=" * 46)
@@ -388,7 +412,12 @@ class App:
                 self._post_ui(finish)
                 self._wake()
 
-        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        try:
+            self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        except Exception as e:
+            self._lifecycle = LifecycleState.RUNNING if self.tunnel.running() else LifecycleState.IDLE
+            self._set_busy(False)
+            self.log("[X] 停止隧道工作线程失败: %s" % e)
 
     def on_rebuild(self):
         self._launch(self._get_route_count(), "重建 ...")
@@ -432,13 +461,17 @@ class App:
                     now_st = self.tun.state()
             except Exception as e:
                 self.log("[X] TUN 操作异常: %s" % e)
-                now_st = self.tun.state()
+                now_st = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
             finally:
                 self._tun_state = now_st
                 self._wake()
                 self._post_ui(lambda s=now_st: self._tun_done(s))
 
-        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        try:
+            self._spawn_worker(work, daemon=False, track_for_shutdown=True)
+        except Exception as e:
+            self.log("[X] 启动 TUN 工作线程失败: %s" % e)
+            self._tun_done((ResourceState.UNKNOWN, Ownership.UNKNOWN))
 
     def _tun_done(self, tun_st):
         self._tun_busy = False
@@ -550,12 +583,13 @@ class App:
                         self._mon_thread = None
                     need_restart = self._want_monitor and not self._closing and not self._closing_ev.is_set() and not self._destroyed
                 if need_restart:
-                    try:
-                        self.root.after(0, self._start_monitor)
-                    except Exception:
-                        self._post_ui(self._start_monitor)
+                    self._post_ui(self._start_monitor)
         with self._mon_lock:
-            self._mon_thread = self._spawn_worker(loop, daemon=True)
+            try:
+                self._mon_thread = self._spawn_worker(loop, daemon=True)
+            except Exception as e:
+                self._mon_thread = None
+                self.log("[X] 启动状态监控线程失败: %s" % e)
 
     def _sync_side_buttons(self):
         if self._tun_busy or self._closing:
@@ -587,6 +621,23 @@ class App:
         except tk.TclError:
             pass
 
+    def _restore_after_close_abort(self, tun_st, lifecycle_state, error_msg=None):
+        """统一恢复退出取消或退出失败后的主线程状态，保证 _closing 与 _closing_ev 同步清除。"""
+        if self._destroyed:
+            return
+        self._closing_ev.clear()
+        self._closing = False
+        self._lifecycle = lifecycle_state
+        if error_msg is not None:
+            self.lbl_tun.configure(text="清理失败", foreground="#c00")
+            messagebox.showerror(
+                "无法确认退出安全",
+                "%s\n\n请先检查系统进程与网络状态，本次退出已取消。" % error_msg)
+        self._set_busy(False)
+        self.btn_bench.configure(state="disabled" if self._bench_busy else "normal")
+        self._refresh_tun_btn(tun_st)
+        self._start_monitor()
+
     def on_close(self):
         """完全非阻塞退出：Tk 主线程不执行外部查询，由非 daemon 工作线程完成检查与清理。"""
         if self._closing or self._destroyed:
@@ -603,10 +654,11 @@ class App:
         def shutdown_worker():
             failed_msg = None
             post_tun_st = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
+            tunnel_still_on = False
             try:
                 # 先等待所有在途的资源变更工作线程排空，避免关闭期间并发启动 TUN/隧道
                 me = threading.current_thread()
-                drain_deadline = time.monotonic() + 15.0
+                drain_deadline = time.monotonic() + float(self._drain_timeout)
                 while True:
                     with self._workers_lock:
                         pending = [t for t in self._op_workers if t is not me and t.is_alive()]
@@ -636,23 +688,33 @@ class App:
                         answered = threading.Event()
 
                         def ask_user():
+                            if self._destroyed:
+                                answered.set()
+                                return
                             try:
                                 confirmed[0] = bool(messagebox.askokcancel("退出", msg))
                             finally:
                                 answered.set()
 
                         self._post_ui(ask_user)
-                        answered.wait()
+                        confirm_deadline = time.monotonic() + float(self._confirm_timeout)
+                        while not answered.is_set():
+                            if self._destroyed:
+                                return
+                            left = confirm_deadline - time.monotonic()
+                            if left <= 0:
+                                self.log("[WARN] 等待退出确认超时，已默认取消退出")
+                                break
+                            answered.wait(timeout=min(0.1, left))
+
+                        if self._destroyed:
+                            return
 
                         if not confirmed[0]:
-                            def cancel_close():
-                                self._closing = False
-                                self._lifecycle = LifecycleState.RUNNING if tunnel_on else LifecycleState.IDLE
-                                self._set_busy(False)
-                                self.btn_bench.configure(state="normal")
-                                self._refresh_tun_btn(tun_st)
-                                self._start_monitor()
-                            self._post_ui(cancel_close)
+                            target_state = LifecycleState.RUNNING if tunnel_on else LifecycleState.IDLE
+                            self._post_ui(
+                                lambda s=tun_st, lc=target_state: self._restore_after_close_abort(s, lc)
+                            )
                             return
 
                     with self._op_lock:
@@ -670,30 +732,40 @@ class App:
 
                     if failed_msg is None:
                         self._sweep_leftovers()
-                    post_tun_st = self.tun.state()
+                    try:
+                        post_tun_st = self.tun.state()
+                    except Exception as e:
+                        post_tun_st = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
+                        if failed_msg is None:
+                            failed_msg = "关闭后查询 TUN 状态异常: %s" % e
+                    if failed_msg is None and post_tun_st[0] == ResourceState.UNKNOWN:
+                        failed_msg = "无法确认系统 TUN 最终状态，已保留窗口以便手动检查"
             except Exception as e:
                 failed_msg = "退出清理异常: %s" % e
+            finally:
+                try:
+                    tunnel_still_on = bool(self.tunnel.has_live_children())
+                except Exception:
+                    tunnel_still_on = False
 
             def finish_close():
+                if self._destroyed:
+                    return
                 if failed_msg is not None:
-                    self._closing_ev.clear()
-                    self._closing = False
-                    self._lifecycle = LifecycleState.IDLE
-                    self.lbl_tun.configure(text="清理失败", foreground="#c00")
-                    messagebox.showerror(
-                        "无法确认退出安全",
-                        "%s\n\n请先检查系统进程与网络状态，本次退出已取消。" % failed_msg)
-                    self._start_monitor()
-                    self._set_busy(False)
-                    self.btn_bench.configure(state="normal")
-                    self._refresh_tun_btn(post_tun_st)
+                    actual_state = LifecycleState.RUNNING if tunnel_still_on else LifecycleState.ERROR
+                    self._restore_after_close_abort(post_tun_st, actual_state, error_msg=failed_msg)
                     return
                 self._destroy_root()
 
             self._post_ui(finish_close)
 
         # 使用非 daemon 线程，防止主线程退出时清理逻辑被强行截断
-        self._spawn_worker(shutdown_worker, daemon=False)
+        try:
+            self._spawn_worker(shutdown_worker, daemon=False)
+        except Exception as e:
+            self.log("[X] 启动退出工作线程失败: %s" % e)
+            actual_state = LifecycleState.RUNNING if self.tunnel.has_live_children() else LifecycleState.ERROR
+            self._restore_after_close_abort(self._tun_state, actual_state, error_msg="无法启动退出线程: %s" % e)
 
     def _sweep_leftovers(self):
         """退出时不再按全局进程名强杀未知进程，仅做只读提示。"""

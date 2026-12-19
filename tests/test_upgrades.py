@@ -619,18 +619,35 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
             self.assertFalse(tun_guard.guarded_cleanup(4, state_path=state_path, cleanup_fn=lambda: None))
             self.assertTrue(os.path.isfile(state_path))
 
-            # 严格 schema 校验：拒绝缺失 version、错误 version、bool/float/负数 generation、非 dict
+            # 严格 schema 校验（TEST-02）：基于合法 version=2 基线逐字段单点变异，避免被 version 提前掩盖
+            valid_base = {
+                "version": 2,
+                "generation": 1,
+                "instance_id": "11111111-1111-4111-8111-111111111111",
+                "status": "running",
+                "pid": 1234,
+                "process_start_time": "2026-12-19T10:00:00Z",
+            }
+            base_path = os.path.join(d, "valid_base.json")
+            with open(base_path, "w", encoding="utf-8") as f:
+                json.dump(valid_base, f)
+            self.assertIsNotNone(tun_guard.read_tun_state(base_path))
+
             bad_payloads = [
                 '[]',
-                '{"generation": 1}',
-                '{"version": 99, "generation": 1}',
-                '{"version": true, "generation": 1}',
-                '{"version": 1, "generation": true}',
-                '{"version": 1, "generation": 1.9}',
-                '{"version": 1, "generation": 0}',
-                '{"version": 1, "generation": -2}',
-                '{"version": 1, "generation": 1, "pid": false}',
-                '{"version": 1, "generation": 1, "pid": 1.5}',
+                json.dumps({k: v for k, v in valid_base.items() if k != "version"}),
+                json.dumps({**valid_base, "version": 99}),
+                json.dumps({**valid_base, "version": True}),
+                json.dumps({**valid_base, "generation": True}),
+                json.dumps({**valid_base, "generation": 1.9}),
+                json.dumps({**valid_base, "generation": 0}),
+                json.dumps({**valid_base, "generation": -2}),
+                json.dumps({**valid_base, "generation": 2147483648}),
+                json.dumps({**valid_base, "pid": False}),
+                json.dumps({**valid_base, "pid": 1.5}),
+                json.dumps({**valid_base, "pid": 2147483648}),
+                json.dumps({**valid_base, "instance_id": "not-a-uuid"}),
+                json.dumps({**valid_base, "status": "stopped"}),
             ]
             for idx, payload in enumerate(bad_payloads):
                 p = os.path.join(d, "bad_%d.json" % idx)
@@ -644,9 +661,20 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             state_path = os.path.join(d, ".tun_state.json")
             tun_guard.write_tun_generation(5, state_path=state_path, pid=5555)
-            with mock.patch("tun_guard.os.remove", side_effect=OSError("locked")):
+            real_remove = os.remove
+            target_abs = os.path.abspath(state_path)
+            attempts = []
+
+            def selective_remove(path, *a, **kw):
+                if os.path.abspath(path) == target_abs:
+                    attempts.append(path)
+                    raise OSError("locked")
+                return real_remove(path, *a, **kw)
+
+            with mock.patch("tun_guard.os.remove", side_effect=selective_remove):
                 self.assertFalse(tun_guard.guarded_cleanup(
                     5, state_path=state_path, cleanup_fn=lambda: True))
+            self.assertEqual(len(attempts), 1, "must hit exact state_path deletion branch once")
             self.assertTrue(os.path.isfile(state_path))
 
     def test_tunnel_stop_retains_unconfirmed_children(self):
@@ -761,7 +789,7 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
         t.clients = [(10801, stubborn)]
         t.threads = 1
 
-        with mock.patch.object(tunnelmod, "popen") as m_popen:
+        with mock.patch.object(tunnelmod.os.path, "exists", return_value=True),              mock.patch.object(tunnelmod, "popen") as m_popen:
             ok, msg = t.start(2)
             self.assertFalse(ok)
             self.assertIn("未确认退出", msg)
@@ -770,10 +798,19 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
             self.assertEqual(len(t.clients), 1)
             self.assertIs(t.clients[0][1], stubborn)
 
-        # Also validate invalid public start() arguments
+        # Missing binary MUST abort BEFORE _stop_locked() so running tunnel is not torn down (R4-P1-09)
+        with mock.patch.object(tunnelmod.os.path, "exists", return_value=False),              mock.patch.object(t, "_stop_locked") as m_stop:
+            ok_miss, _ = t.start(2)
+            self.assertFalse(ok_miss)
+            m_stop.assert_not_called()
+            self.assertEqual(len(t.clients), 1)
+
+        # Also validate invalid public start() arguments (reject bool, float, non-positive)
         t2 = tunnelmod.Tunnel(log=lambda _m: None)
         ok_bool, _ = t2.start(True)
         self.assertFalse(ok_bool)
+        ok_float, _ = t2.start(1.9)
+        self.assertFalse(ok_float)
         ok_zero, _ = t2.start(0)
         self.assertFalse(ok_zero)
 
@@ -802,7 +839,7 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
                 popen_calls.append(cmd)
                 return LiveProc(9000 + len(popen_calls))
 
-            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(t1, "ready_files", return_value=[]),                  mock.patch.object(t2, "ready_files", return_value=[]),                  mock.patch.object(tunmod, "socks_ok", return_value=True),                  mock.patch.object(tunmod, "popen", side_effect=fake_popen),                  mock.patch.object(tunmod.time, "sleep", return_value=None):
+            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(t1, "ready_files", return_value=[]),                  mock.patch.object(t2, "ready_files", return_value=[]),                  mock.patch.object(tunmod, "socks_ok", return_value=True),                  mock.patch.object(tunmod, "popen", side_effect=fake_popen),                  mock.patch.object(tunmod, "get_process_start_time_iso", return_value="2026-12-19T10:00:00Z"),                  mock.patch.object(tunmod.time, "sleep", return_value=None):
                 ok1, _msg1 = t1.on()
                 self.assertTrue(ok1)
                 self.assertIsNotNone(t1.instance_id)
@@ -835,6 +872,24 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
                 cleanup_fn=lambda: "success",
             ))
             self.assertTrue(os.path.isfile(state_path))
+
+
+    def test_parse_tasklist_csv_strict_returns_unknown_on_malformed_output(self):
+        from gui_core import proc as procmod
+        ok_empty, pids_empty = procmod.parse_tasklist_csv_strict("")
+        self.assertTrue(ok_empty)
+        self.assertEqual(pids_empty, [])
+
+        ok_info, pids_info = procmod.parse_tasklist_csv_strict(
+            "INFO: No tasks are running which match the specified criteria.\n",
+            "sing-box.exe",
+        )
+        self.assertTrue(ok_info)
+        self.assertEqual(pids_info, [])
+
+        ok_bad, pids_bad = procmod.parse_tasklist_csv_strict("ERROR: Access is denied.\n", "sing-box.exe")
+        self.assertFalse(ok_bad)
+        self.assertEqual(pids_bad, [])
 
 
 if __name__ == "__main__":
