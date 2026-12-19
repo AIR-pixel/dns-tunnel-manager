@@ -1,5 +1,5 @@
 {
-  "_comment": "复制本文件为 config.json 后修改。以 _ 开头的键会被忽略。203.0.113.10 是文档示例地址，仅供 sing-box TUN 配置参考。",
+  "_comment": "复制本文件为 config.json 后修改。以 _ 开头的键会被忽略。所有非 _ 键均与 src/gui_core/config.py 的 DEFAULTS 一一对应。若需配置 sing-box TUN，请另外复制 src/singbox-tun-global.example.json 为 src/singbox-tun-global.json（其中示例服务器地址 203.0.113.10 需替换为真实地址）。",
   "domain": "t.example.com",
   "resolver": "8.8.8.8:53",
   "congestion": "bbr",
@@ -10,7 +10,5 @@
   "agg_port": 7000,
   "client_base": 7001,
   "default_routes": 4,
-  "http_port": 8080,
-  "server_ip": "203.0.113.10",
-  "fallback_resolver": "1.1.1.1:53"
+  "http_port": 8080
 }

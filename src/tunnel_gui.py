@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""DNS 隧道客户端管理器（Windows）。pythonw 启动，隧道与 TUN 两个开关独立，不开机自启。
+"""DNS 隧道客户端管理器（Windows，实验版）。pythonw 启动，隧道与 TUN 两个开关独立，不开机自启。
 
 逻辑在 gui_core/。"""
 import os
@@ -23,7 +23,7 @@ from gui_core.config import (
     MONITOR_IDLE_SEC, MONITOR_STOPPED_SEC)
 from gui_core import config as app_config
 from gui_core.probes import count_conns, http_via_socks, probe_all_routes
-from gui_core.proc import sweep_leftovers
+from gui_core.proc import ResourceState, diagnose_leftovers
 from gui_core.resolver_bench import (
     DEFAULT_RESOLVERS, benchmark_resolvers, select_best_resolver)
 from gui_core.tun import Tun
@@ -33,19 +33,23 @@ from gui_core.tunnel import Tunnel
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("DNS Tunnel Manager")
+        root.title("DNS Tunnel Manager (Experimental)")
         root.geometry("700x600")
         root.minsize(620, 520)
 
         self.tunnel = Tunnel(self.log)
         self.tun = Tun(self.log)
         self.q = queue.Queue()
+        self._ui_q = queue.Queue()
         self.mon_stop = threading.Event()
         self._wake_mon = threading.Event()
         self.auto_heal = tk.BooleanVar(value=True)
+        self.auto_heal_enabled = threading.Event()
+        self.auto_heal_enabled.set()
         self.busy = False
         self._bench_busy = False
         self._tun_busy = False
+        self._closing = False
         # None = 还没查过。False 且隧道也停着时，监控不再每 2 秒 tasklist。
         self._tun_on = None
 
@@ -59,7 +63,13 @@ class App:
             self.log("未找到 config.json，使用占位默认值（域名 %s）" % app_config.DOMAIN)
         if app_config.CONFIG_ERROR:
             self.log("[X] " + app_config.CONFIG_ERROR)
+        for w in getattr(app_config, "CONFIG_WARNINGS", ()):
+            self.log("[WARN] " + w)
         root.after(400, self._check_leftovers)
+
+    def _post_ui(self, fn):
+        """线程安全地投递 UI 回调到主线程队列，由 _pump 统一消费。"""
+        self._ui_q.put(fn)
 
     def _wake(self):
         self._wake_mon.set()
@@ -75,32 +85,43 @@ class App:
                 return self.mon_stop.is_set()
         return True
 
+    def _on_auto_heal_toggle(self):
+        if self.auto_heal.get():
+            self.auto_heal_enabled.set()
+        else:
+            self.auto_heal_enabled.clear()
+
+    def _get_route_count(self):
+        try:
+            val = int(self.n_var.get())
+        except (tk.TclError, ValueError, TypeError):
+            val = app_config.DEFAULT_ROUTES
+            self.n_var.set(val)
+        return max(1, min(val, MAX_THREADS))
+
     def _check_leftovers(self):
+        """启动时只读诊断，不自动修改任何未确认归属的进程或网卡。"""
         def work():
-            pids = self.tun.singbox_pids()
-            adapter = self.tun.tun_adapter_left()
-            self.root.after(0, lambda: self._prompt_leftovers(pids, adapter))
+            proc_state, pids = self.tun.singbox_pids_state()
+            adapter_state = self.tun.tun_adapter_state()
+            self._post_ui(lambda: self._report_leftovers(proc_state, pids, adapter_state))
         threading.Thread(target=work, daemon=True).start()
 
-    def _prompt_leftovers(self, pids, adapter):
-        if not pids and not adapter:
+    def _report_leftovers(self, proc_state, pids, adapter_state):
+        if self._closing:
             return
         detail = []
-        if pids:
-            detail.append("%d 个 sing-box 进程" % len(pids))
-        if adapter:
-            detail.append("sing-tun 网卡")
-        msg = ("检测到上次残留的 TUN：\n\n  " + "\n  ".join(detail)
-               + "\n\n这会占用全局路由，可能导致其他软件无法上网。\n\n立即清理？")
-        if messagebox.askyesno("发现残留", msg):
-            self.log("清理残留 TUN ...")
-            ok, m = self.tun.off_elevated()
-            self.log(("[OK] " if ok else "[X] ") + m)
-            if not ok:
-                messagebox.showwarning(
-                    "清理未完成",
-                    "残留没有完全清掉。\n\n请以管理员身份运行 src\\scripts\\stop-tun.ps1，或重启电脑。")
-        self._tun_on = self.tun.running()
+        if proc_state == ResourceState.PRESENT and pids:
+            detail.append("%d 个 sing-box 进程 (PID: %s)" % (
+                len(pids), ", ".join(str(p) for p in pids)))
+        if adapter_state == ResourceState.PRESENT:
+            detail.append("名称/描述含 sing-tun 或 wintun 的虚拟网卡（可能属于 WireGuard 或其他 VPN）")
+        if detail:
+            self.log("[诊断] 启动检查发现已有系统资源（未确认归属，已保持原状，不自动清理）: " + "；".join(detail))
+        if proc_state == ResourceState.PRESENT:
+            self._tun_on = True
+        elif proc_state == ResourceState.ABSENT:
+            self._tun_on = False
         self._refresh_tun_btn(self._tun_on)
 
     def _pack_row(self, parent, title):
@@ -113,7 +134,7 @@ class App:
     def _build_ui(self):
         r1 = self._pack_row(self.root, "隧道")
         ttk.Label(r1, text="线程数:").pack(side="left")
-        self.n_var = tk.IntVar(value=4)
+        self.n_var = tk.IntVar(value=app_config.DEFAULT_ROUTES)
         ttk.Spinbox(r1, from_=1, to=MAX_THREADS, textvariable=self.n_var, width=5).pack(
             side="left", padx=(4, 12))
         self.btn_start = ttk.Button(r1, text="启动", width=8, command=self.on_start)
@@ -121,7 +142,10 @@ class App:
         self.btn_rebuild = ttk.Button(r1, text="重建", width=8, command=self.on_rebuild)
         for b in (self.btn_start, self.btn_stop, self.btn_rebuild):
             b.pack(side="left", padx=2)
-        ttk.Checkbutton(r1, text="自动重连", variable=self.auto_heal).pack(side="left", padx=(10, 0))
+        ttk.Checkbutton(
+            r1, text="自动重连", variable=self.auto_heal,
+            command=self._on_auto_heal_toggle,
+        ).pack(side="left", padx=(10, 0))
 
         r_res = self._pack_row(self.root, "DNS Resolver 并发优选")
         self.btn_bench = ttk.Button(r_res, text="优选 Resolver", width=14,
@@ -132,7 +156,7 @@ class App:
         self.lbl_resolver.pack(side="left", padx=12)
         ttk.Label(r_res, text="并发测速 + EDNS0 检测", foreground="#888").pack(side="right")
 
-        r2 = self._pack_row(self.root, "TUN 全局模式（独立开关）")
+        r2 = self._pack_row(self.root, "TUN 全局模式（独立开关 / 实验性）")
         self.btn_tun = ttk.Button(r2, text="开启 TUN", width=12, command=self.on_tun_toggle)
         self.btn_tun.pack(side="left")
         self.lbl_tun = ttk.Label(r2, text="未开启", foreground="#888")
@@ -180,16 +204,25 @@ class App:
                     self.txt.delete("1.0", "500.0")
         except queue.Empty:
             pass
+        try:
+            while True:
+                fn = self._ui_q.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
         self.root.after(120, self._pump)
 
     def _set_busy(self, busy):
         self.busy = busy
-        state = "disabled" if busy else "normal"
+        state = "disabled" if (busy or self._closing) else "normal"
         for b in (self.btn_start, self.btn_stop, self.btn_rebuild):
             b.configure(state=state)
 
     def on_bench_resolvers(self):
-        if self._bench_busy:
+        if self._bench_busy or self._closing:
             return
         self._bench_busy = True
         self.btn_bench.configure(state="disabled")
@@ -223,20 +256,23 @@ class App:
                         best.resolver, best.median_ms))
                     if self.tunnel.running():
                         self.log("提示：点击「重建」使新 Resolver 立即生效")
-                    self.root.after(0, lambda v=best.resolver: self.lbl_resolver.configure(
+                    self._post_ui(lambda v=best.resolver: self.lbl_resolver.configure(
                         text="当前: %s" % v))
                 else:
                     self.log("[X] 未找到可用 Resolver，保留当前配置: %s" % self.tunnel.resolver)
+            except Exception as e:
+                self.log("[X] Resolver 测速异常: %s" % e)
             finally:
                 def done():
                     self._bench_busy = False
-                    self.btn_bench.configure(state="normal")
-                self.root.after(0, done)
+                    if not self._closing:
+                        self.btn_bench.configure(state="normal")
+                self._post_ui(done)
 
         threading.Thread(target=work, daemon=True).start()
 
     def _launch(self, n, banner, expected_gen=None):
-        if self.busy:
+        if self.busy or self._closing:
             return
         if expected_gen is not None and not self.tunnel.is_current_generation(expected_gen):
             return
@@ -245,43 +281,54 @@ class App:
             self.log(banner)
 
         def work():
-            def prog(stage, msg, _m=None):
-                self.root.after(0, lambda m=msg: self.lbl_stage.configure(text=m))
-            ok, text = self.tunnel.start(n, on_progress=prog, expected_gen=expected_gen)
-            self.log(("[OK] " if ok else "[X] ") + text)
-            self.root.after(0, lambda: self._set_busy(False))
-            if ok:
-                self.root.after(0, lambda: self.lbl_stage.configure(text=""))
-            self._wake()
+            ok = False
+            try:
+                def prog(stage, msg, _m=None):
+                    self._post_ui(lambda m=msg: self.lbl_stage.configure(text=m))
+                ok, text = self.tunnel.start(n, on_progress=prog, expected_gen=expected_gen)
+                self.log(("[OK] " if ok else "[X] ") + text)
+            except Exception as e:
+                self.log("[X] 隧道启动异常: %s" % e)
+            finally:
+                def finish():
+                    self._set_busy(False)
+                    if ok:
+                        self.lbl_stage.configure(text="")
+                self._post_ui(finish)
+                self._wake()
 
         threading.Thread(target=work, daemon=True).start()
 
     def on_start(self):
-        self._launch(self.n_var.get(), "=" * 46)
+        self._launch(self._get_route_count(), "=" * 46)
 
     def on_stop(self):
-        if self.busy:
+        if self.busy or self._closing:
             return
         self._set_busy(True)
 
         def work():
-            self.tunnel.stop()
-            self.root.after(0, lambda: self._set_busy(False))
-            self._wake()
+            try:
+                self.tunnel.stop()
+            except Exception as e:
+                self.log("[X] 停止隧道异常: %s" % e)
+            finally:
+                self._post_ui(lambda: self._set_busy(False))
+                self._wake()
 
         threading.Thread(target=work, daemon=True).start()
 
     def on_rebuild(self):
-        self._launch(self.n_var.get(), "重建 ...")
+        self._launch(self._get_route_count(), "重建 ...")
 
     def _auto_rebuild_for_gen(self, gen):
         """仅当当前隧道代际仍为 gen 时执行自动重建，防止旧探针回调误杀新代际。"""
-        if not self.tunnel.is_current_generation(gen):
+        if self._closing or not self.tunnel.is_current_generation(gen):
             return
-        self._launch(self.n_var.get(), "自动重建 (gen=%d) ..." % gen, expected_gen=gen)
+        self._launch(self._get_route_count(), "自动重建 (gen=%d) ..." % gen, expected_gen=gen)
 
     def on_tun_toggle(self):
-        if self._tun_busy:
+        if self._tun_busy or self._closing:
             return
         self._tun_busy = True
         self.btn_tun.configure(state="disabled")
@@ -304,10 +351,13 @@ class App:
                             break
                 else:
                     now = self.tun.running()
+            except Exception as e:
+                self.log("[X] TUN 操作异常: %s" % e)
+                now = self.tun.running()
             finally:
                 self._tun_on = now
                 self._wake()
-                self.root.after(0, lambda v=now: self._tun_done(v))
+                self._post_ui(lambda v=now: self._tun_done(v))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -320,7 +370,7 @@ class App:
             running = bool(self._tun_on)
         else:
             self._tun_on = running
-        if self._tun_busy:
+        if self._tun_busy or self._closing:
             return
         self.btn_tun.configure(state="normal")
         if running:
@@ -379,24 +429,27 @@ class App:
                 if dead and ok:
                     state += " [%s]" % ",".join(str(x) for x in dead)
                 self._ui(state=state, lat=lat, conn=str(nconn), thr=str(n_thr))
-                if (self.auto_heal.get() and fail >= HEALTH_FAILS_BEFORE_REBUILD
+                if (self.auto_heal_enabled.is_set()
+                        and fail >= HEALTH_FAILS_BEFORE_REBUILD
                         and self.tunnel.running() and not self.busy
                         and self.tunnel.is_current_generation(gen)):
                     self.log("[!] 连续 %d 次异常（含慢速/卡死），自动重建 (gen=%d)" % (fail, gen))
                     if dead:
                         self.log("    卡死路: " + ",".join(str(x) for x in dead))
                     fail = 0
-                    self.root.after(0, lambda g=gen: self._auto_rebuild_for_gen(g))
+                    self._post_ui(lambda g=gen: self._auto_rebuild_for_gen(g))
                 if self._wait_mon(MONITOR_ACTIVE_SEC):
                     return
 
         threading.Thread(target=loop, daemon=True).start()
 
     def _sync_side_buttons(self):
+        if self._tun_busy or self._closing:
+            return
         tun_now = self.tun.running()
         if tun_now != self._tun_on:
             self._tun_on = tun_now
-            self.root.after(0, lambda v=tun_now: self._refresh_tun_btn(v))
+            self._post_ui(lambda v=tun_now: self._refresh_tun_btn(v))
 
     def _ui(self, **kw):
         def apply():
@@ -408,60 +461,78 @@ class App:
                 self.lbl_conn.configure(text="连接: " + kw["conn"])
             if "thr" in kw:
                 self.lbl_thr.configure(text="隧道: " + kw["thr"])
-        self.root.after(0, apply)
+        self._post_ui(apply)
 
     def on_close(self):
+        """异步退出：不阻塞 Tk 主线程，仅清理本实例持有的子进程。"""
+        if self._closing:
+            return
         tun_on = self.tun.running()
-        if self.tunnel.running() or tun_on:
+        tunnel_on = self.tunnel.has_live_children()
+        if tunnel_on or tun_on:
             parts = []
-            if self.tunnel.running():
+            if tunnel_on:
                 parts.append("隧道（%d 条）" % self.tunnel.threads)
             if tun_on:
                 parts.append("TUN 全局代理")
             msg = "以下服务正在运行：\n\n  " + "\n  ".join(parts)
-            msg += "\n\n退出会全部关闭。"
+            msg += "\n\n退出会关闭本实例启动的服务。"
             if not messagebox.askokcancel("退出", msg):
                 return
 
+        self._closing = True
+        self._set_busy(True)
+        self.btn_tun.configure(state="disabled")
+        self.btn_bench.configure(state="disabled")
+        self.lbl_state.configure(text="状态: 正在关闭...")
+        if tun_on:
+            self.lbl_tun.configure(text="正在关闭...", foreground="#c80")
         self.mon_stop.set()
         self._wake()
 
-        if tun_on:
-            self.lbl_tun.configure(text="正在关闭...", foreground="#c80")
-            self.root.update_idletasks()
-            ok, msg = self.tun.off_elevated()
-            self.log(("[OK] " if ok else "[X] ") + msg)
-            for _attempt in range(3):
-                time.sleep(0.8)
-                if not self.tun.running() and not self.tun.tun_adapter_left():
-                    break
-            else:
-                self.lbl_tun.configure(text="清理失败", foreground="#c00")
-                messagebox.showerror(
-                    "无法退出",
-                    "TUN 没有清理干净，退出会导致全机断网。\n\n"
-                    "请按顺序尝试：\n"
-                    "  1. 再次点击「关闭 TUN」\n"
-                    "  2. 以管理员身份运行 src\\scripts\\stop-tun.ps1\n"
-                    "  3. 重启电脑\n\n本次退出已取消。")
-                self.mon_stop.clear()
-                self._start_monitor()
-                self._tun_on = self.tun.running()
-                self._refresh_tun_btn(self._tun_on)
-                return
+        def shutdown_worker():
+            tun_failed_msg = None
+            try:
+                if tun_on:
+                    ok, msg = self.tun.off_elevated()
+                    self.log(("[OK] " if ok else "[X] ") + msg)
+                    if not ok:
+                        tun_failed_msg = msg
+                if tun_failed_msg is None:
+                    if self.tunnel.has_live_children():
+                        self.tunnel.stop(quiet=True)
+                    self._sweep_leftovers()
+            except Exception as e:
+                tun_failed_msg = "退出清理异常: %s" % e
 
-        if self.tunnel.running():
-            self.lbl_state.configure(text="状态: 正在关闭...")
-            self.root.update_idletasks()
-            self.tunnel.stop(quiet=True)
+            def finish_close():
+                if tun_failed_msg is not None:
+                    self._closing = False
+                    self.lbl_tun.configure(text="清理失败", foreground="#c00")
+                    messagebox.showerror(
+                        "无法确认退出安全",
+                        "TUN 未能确认关闭：%s\n\n"
+                        "请先检查系统网络状态或以管理员运行 src\\scripts\\stop-tun.ps1，"
+                        "本次退出已取消。" % tun_failed_msg)
+                    self.mon_stop.clear()
+                    self._start_monitor()
+                    self._set_busy(False)
+                    self.btn_bench.configure(state="normal")
+                    self._tun_on = self.tun.running()
+                    self._refresh_tun_btn(self._tun_on)
+                    return
+                self.root.destroy()
 
-        self._sweep_leftovers()
-        if self.tun.tun_adapter_left():
-            self.tun.cleanup_adapter()
-        self.root.destroy()
+            self._post_ui(finish_close)
+
+        threading.Thread(target=shutdown_worker, daemon=True).start()
 
     def _sweep_leftovers(self):
-        sweep_leftovers(log=self.log, current_pid=os.getpid())
+        """退出时不再按全局进程名强杀未知进程，仅做只读提示。"""
+        candidates = diagnose_leftovers(current_pid=os.getpid())
+        if candidates:
+            summary = ", ".join("%s(%d)" % (n, p) for p, n, _ in candidates)
+            self.log("未确认归属的进程仅报告，不自动终止: " + summary)
 
 
 def main():
@@ -478,6 +549,7 @@ def main():
     App(root)
     root.mainloop()
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -16,6 +16,7 @@ CLIENT_DIR = os.path.dirname(PKG_DIR)          # src/
 REPO_ROOT = os.path.dirname(CLIENT_DIR)        # 仓库根目录
 
 CONFIG_ENV = "DNS_TUNNEL_MANAGER_CONFIG"
+MAX_THREADS = 32
 
 # 占位默认值：全部是示例域名 / 文档保留地址，使用前在 config.json 里改成自己的。
 DEFAULTS = {
@@ -31,6 +32,31 @@ DEFAULTS = {
     "default_routes": 4,
     "http_port": 8080,
 }
+
+INT_BOUNDS = {
+    "agg_port": (1, 65535),
+    "client_base": (1, 65535),
+    "default_routes": (1, MAX_THREADS),
+    "http_port": (1, 65535),
+}
+
+
+def checked_int(value, name, low, high):
+    """严格整数校验：拒绝 bool、非法类型与越界值，失败抛出 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError("%s 不能是布尔值" % name)
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            n = int(value.strip())
+        except ValueError as e:
+            raise ValueError("%s 不是合法整数: %r" % (name, value)) from e
+    else:
+        raise ValueError("%s 必须是整数: %r" % (name, value))
+    if n < low or n > high:
+        raise ValueError("%s 超出范围 [%d, %d]: %d" % (name, low, high, n))
+    return n
 
 
 def config_candidates():
@@ -63,25 +89,46 @@ def load_user_config(paths=None):
     return {}, None, None
 
 
-def merge_config(user):
-    """默认值 + 用户值。忽略以 '_' 开头的注释键；类型不符的值忽略。"""
+def merge_config_with_warnings(user):
+    """默认值 + 用户值，带严格类型与范围校验，返回 (merged_dict, warnings_list)。"""
     out = dict(DEFAULTS)
+    warnings = []
     for k, v in (user or {}).items():
         if k.startswith("_") or k not in DEFAULTS:
             continue
         if isinstance(DEFAULTS[k], int):
+            low, high = INT_BOUNDS[k]
             try:
-                v = int(v)
-            except (TypeError, ValueError):
+                v = checked_int(v, k, low, high)
+            except ValueError as e:
+                warnings.append("配置项已忽略: %s" % e)
                 continue
         elif not isinstance(v, str) or not v.strip():
+            warnings.append("配置项已忽略: %s 必须是非空字符串" % k)
             continue
+        else:
+            v = v.strip()
         out[k] = v
+
+    if out["client_base"] + out["default_routes"] - 1 > 65535:
+        warnings.append(
+            "配置项已忽略: client_base(%d) + default_routes(%d) - 1 超出 65535，已回退默认值"
+            % (out["client_base"], out["default_routes"])
+        )
+        out["client_base"] = DEFAULTS["client_base"]
+        out["default_routes"] = DEFAULTS["default_routes"]
+
+    return out, warnings
+
+
+def merge_config(user):
+    """默认值 + 用户值。忽略以 '_' 开头的注释键；类型不符或越界的值忽略。"""
+    out, _warnings = merge_config_with_warnings(user)
     return out
 
 
 USER_CONFIG, CONFIG_PATH, CONFIG_ERROR = load_user_config()
-_C = merge_config(USER_CONFIG)
+_C, CONFIG_WARNINGS = merge_config_with_warnings(USER_CONFIG)
 
 DOMAIN = _C["domain"]
 RESOLVER = _C["resolver"]
@@ -94,11 +141,10 @@ ROUTE_PROBE_PATH = _C["route_probe_path"]
 # 端口：聚合 7000，默认 4 路 7001..7004，HTTP 桥 8080。
 AGG_PORT = _C["agg_port"]
 CLIENT_BASE = _C["client_base"]
-DEFAULT_ROUTES = max(1, _C["default_routes"])
+DEFAULT_ROUTES = _C["default_routes"]
 ROUTE_PORTS = tuple(range(CLIENT_BASE, CLIENT_BASE + DEFAULT_ROUTES))
 ROUTE_UPSTREAM_SPEC = "%d-%d" % (ROUTE_PORTS[0], ROUTE_PORTS[-1])
 HTTP_PORT = _C["http_port"]
-MAX_THREADS = 32
 
 # 探针与监控。健康判据：首字节 3000ms、慢速 2500ms、连续 3 次才重建。
 PORT_LISTEN_TIMEOUT = 0.3
@@ -148,7 +194,6 @@ TUN_GUARD_SCRIPT = os.path.join(CLIENT_DIR, "tun_guard.py")
 SINGBOX_EXE = find_client(
     os.path.join("_tun", "sing-box.exe"),
     os.path.join("bin", "sing-box.exe"))
-TUN_CONF = find_client(
-    "singbox-tun-global.json",
-    "singbox-tun-global.example.json")
+# 正式 TUN 配置：绝不静默回退到 singbox-tun-global.example.json。
+TUN_CONF = os.path.join(CLIENT_DIR, "singbox-tun-global.json")
 STOP_TUN = os.path.join(CLIENT_DIR, "scripts", "stop-tun.ps1")

@@ -203,5 +203,17 @@ class Tunnel:
             self.log("已停止")
         return True
 
+    def has_live_children(self):
+        """检查当前实例是否仍有存活的子进程（客户端、聚合器或 HTTP 桥）。"""
+        with self._lock:
+            procs = [p for _, p in self.clients]
+            if self.agg is not None:
+                procs.append(self.agg)
+            if self.bridge is not None:
+                procs.append(self.bridge)
+            return any(p is not None and hasattr(p, "poll") and p.poll() is None for p in procs)
+
     def running(self):
-        return len(self.clients) > 0
+        """检查当前实例是否仍有存活的隧道客户端子进程。"""
+        with self._lock:
+            return any(p is not None and hasattr(p, "poll") and p.poll() is None for _, p in self.clients)

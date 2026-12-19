@@ -15,10 +15,13 @@ resolver_bench.py -- 并发 DNS Resolver 测速与自动优选（纯 Python 标�
   python src/gui_core/resolver_bench.py --domain example.com --qtype TXT --attempts 3
 """
 
+from __future__ import annotations
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 import random
 import socket
@@ -26,6 +29,7 @@ import statistics
 import struct
 import sys
 import time
+from typing import Optional
 
 # 仅使用公开通用 DNS Resolver 作为默认候选列表，不含任何个人或内网地址。
 DEFAULT_RESOLVERS = (
@@ -69,14 +73,19 @@ class ResolverResult:
     success_rate: float
     min_ms: float
     median_ms: float
-    rcode: int | None
+    rcode: Optional[int]
     rcode_name: str
     edns0_ok: bool
     edns0_udp_size: int
     error: str = ""
 
     def to_dict(self):
-        return asdict(self)
+        d = asdict(self)
+        for key in ("min_ms", "median_ms", "success_rate"):
+            val = d.get(key)
+            if isinstance(val, float) and not math.isfinite(val):
+                d[key] = None
+        return d
 
 
 def parse_resolver(spec):
@@ -448,7 +457,7 @@ def main(argv=None):
             "best": best.to_dict() if best else None,
             "results": [r.to_dict() for r in results],
         }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_results_table(results))
         if best:
