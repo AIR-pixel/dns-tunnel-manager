@@ -158,6 +158,14 @@ function Test-ValidGuid($val) {
     return ($g -ne [Guid]::Empty)
 }
 
+function ConvertTo-NormalizedGuid($val) {
+    $g = [Guid]::Empty
+    if ($null -eq $val -or -not [Guid]::TryParse("$val".Trim(), [ref]$g) -or $g -eq [Guid]::Empty) {
+        throw "Invalid GUID value: '$val'"
+    }
+    return $g.ToString('D').ToLowerInvariant()
+}
+
 function ConvertTo-NormalizedPrefix([string]$prefix) {
     $p = $prefix.Trim()
     if ($p -notmatch '/') { $p = "$p/32" }
@@ -289,12 +297,31 @@ function Get-AdapterByNameTriState([string]$alias) {
 }
 
 function Get-AdapterByGuidTriState([string]$guid) {
-    $norm = "$guid".Trim()
+    $norm = ConvertTo-NormalizedGuid $guid
     try {
         $all = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
         $items = @($all | Where-Object {
-            $null -ne $_ -and ($_.PSObject.Properties.Name -contains 'InterfaceGuid') -and ("$($_.InterfaceGuid)".Trim() -eq $norm)
+            if ($null -eq $_ -or -not ($_.PSObject.Properties.Name -contains 'InterfaceGuid')) { return $false }
+            if (-not (Test-ValidGuid $_.InterfaceGuid)) { return $false }
+            return ((ConvertTo-NormalizedGuid $_.InterfaceGuid) -eq $norm)
         })
+        return [ordered]@{
+            state = if ($items.Count -gt 0) { 'PRESENT' } else { 'ABSENT' }
+            items = $items
+            error = $null
+        }
+    } catch {
+        if (Test-IsNotFoundError $_) {
+            return [ordered]@{ state = 'ABSENT'; items = @(); error = $null }
+        }
+        return [ordered]@{ state = 'UNKNOWN'; items = @(); error = $_.Exception.Message }
+    }
+}
+
+function Get-IPInterfaceByIndexTriState([int]$ifIndex) {
+    try {
+        $res = @(Get-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction Stop)
+        $items = @($res | Where-Object { $null -ne $_ })
         return [ordered]@{
             state = if ($items.Count -gt 0) { 'PRESENT' } else { 'ABSENT' }
             items = $items
@@ -392,16 +419,22 @@ function Assert-ValidState($state) {
     if ($ifaces.Count -ne 2) {
         throw "State snapshot $StatePath must contain exactly 2 interface entries (got $($ifaces.Count))"
     }
+    $validIfaceStatuses = @('unchanged', 'planned', 'applying', 'applied', 'unknown')
+    $validRouteStatuses = @('planned', 'applying', 'applied', 'unknown')
     $seenGuids = @{}
+    $secondaryGuidNorm = $null
     foreach ($iface in $ifaces) {
         if (-not (Test-ValidGuid $iface.interface_guid)) {
             throw "State snapshot $StatePath has missing or invalid interface_guid for '$($iface.alias)'"
         }
-        $gKey = "$($iface.interface_guid)".Trim().ToLowerInvariant()
+        $gKey = ConvertTo-NormalizedGuid $iface.interface_guid
         if ($seenGuids.ContainsKey($gKey)) {
-            throw "State snapshot $StatePath has duplicate interface_guid '$($iface.interface_guid)'"
+            throw "State snapshot $StatePath has duplicate normalized interface_guid '$($iface.interface_guid)'"
         }
         $seenGuids[$gKey] = $true
+        if ("$($iface.role)" -eq 'secondary') {
+            $secondaryGuidNorm = $gKey
+        }
 
         if ($null -eq $iface.before) {
             throw "State snapshot $StatePath is missing 'before' object for '$($iface.alias)'"
@@ -416,15 +449,28 @@ function Assert-ValidState($state) {
         if (-not ($iface.applied -is [bool])) {
             throw "State snapshot $StatePath has non-boolean 'applied' for '$($iface.alias)'"
         }
+        $stVal = if ($iface.PSObject.Properties.Name -contains 'status') { "$($iface.status)" } else { '' }
+        if ($stVal -notin $validIfaceStatuses) {
+            throw "State snapshot $StatePath has invalid status '$stVal' for interface '$($iface.alias)'"
+        }
+        if (($iface.applied -eq $true -and $stVal -ne 'applied') -or ($stVal -eq 'applied' -and $iface.applied -ne $true)) {
+            throw "State snapshot $StatePath has inconsistent applied=$($iface.applied) / status='$stVal' for interface '$($iface.alias)'"
+        }
         if ($iface.applied -eq $true -and -not (Test-StrictInt $iface.applied_metric 1 9999)) {
             throw "State snapshot $StatePath has invalid applied_metric for modified interface '$($iface.alias)'"
         }
+    }
+    if (-not $secondaryGuidNorm) {
+        throw "State snapshot $StatePath is missing a secondary interface entry"
     }
 
     foreach ($p in @($state.pinned_routes | Where-Object { $null -ne $_ })) {
         [void](ConvertTo-NormalizedPrefix "$($p.destination_prefix)")
         if (-not (Test-ValidGuid $p.interface_guid)) {
             throw "State snapshot $StatePath has invalid interface_guid on pinned route '$($p.destination_prefix)'"
+        }
+        if ((ConvertTo-NormalizedGuid $p.interface_guid) -ne $secondaryGuidNorm) {
+            throw "State snapshot $StatePath pinned route '$($p.destination_prefix)' interface_guid does not match secondary adapter GUID"
         }
         $ip = $null
         if (-not [System.Net.IPAddress]::TryParse("$($p.next_hop)", [ref]$ip) -or
@@ -436,6 +482,13 @@ function Assert-ValidState($state) {
         }
         if (-not ($p.applied -is [bool])) {
             throw "State snapshot $StatePath has non-boolean 'applied' on pinned route '$($p.destination_prefix)'"
+        }
+        $pSt = if ($p.PSObject.Properties.Name -contains 'status') { "$($p.status)" } else { '' }
+        if ($pSt -notin $validRouteStatuses) {
+            throw "State snapshot $StatePath has invalid status '$pSt' on pinned route '$($p.destination_prefix)'"
+        }
+        if (($p.applied -eq $true -and $pSt -ne 'applied') -or ($pSt -eq 'applied' -and $p.applied -ne $true)) {
+            throw "State snapshot $StatePath has inconsistent applied=$($p.applied) / status='$pSt' on pinned route '$($p.destination_prefix)'"
         }
     }
 }
@@ -495,25 +548,48 @@ function Test-InterfaceMatchesBefore($ipObj, $before) {
     return ($curAuto -eq 'Disabled' -and ([int]$ipObj.InterfaceMetric -eq [int]$before.interface_metric))
 }
 
+function Test-IsCleanlyUnapplied($item) {
+    if ($null -eq $item) { return $true }
+    $st = if ($item.PSObject.Properties.Name -contains 'status') { "$($item.status)" } else { '' }
+    return ($item.applied -eq $false -and ($st -in @('planned', 'unchanged')))
+}
+
+function Resolve-UniqueAdapterByGuid([string]$guid, [string]$contextLabel) {
+    $adQ = Get-AdapterByGuidTriState $guid
+    if ($adQ.state -eq 'UNKNOWN') {
+        throw "$($contextLabel): failed to query adapter by InterfaceGuid $($guid): $($adQ.error)"
+    }
+    if ($adQ.state -ne 'PRESENT' -or $adQ.items.Count -ne 1) {
+        throw "$($contextLabel): adapter identity unavailable or ambiguous for InterfaceGuid $($guid) (state=$($adQ.state), count=$($adQ.items.Count))"
+    }
+    return $adQ.items[0]
+}
+
 function Restore-Metric($snap) {
     if (-not $snap) { return }
-    if ($snap.applied -ne $true) {
+    if (Test-IsCleanlyUnapplied $snap) {
         Write-Info "$($snap.alias): not modified by apply (status=$($snap.status)); skipping restore"
         return
     }
-
-    $adQ = Get-AdapterByGuidTriState $snap.interface_guid
-    if ($adQ.state -eq 'UNKNOWN') {
-        throw "failed to query adapter by InterfaceGuid $($snap.interface_guid): $($adQ.error)"
+    if ($snap.applied -ne $true -or "$($snap.status)" -ne 'applied') {
+        $adQ = Get-AdapterByGuidTriState $snap.interface_guid
+        $liveDesc = 'unavailable'
+        if ($adQ.state -eq 'PRESENT' -and $adQ.items.Count -eq 1) {
+            $ipChk = Get-IPInterfaceByIndexTriState ([int]$adQ.items[0].InterfaceIndex)
+            if ($ipChk.state -eq 'PRESENT' -and $ipChk.items.Count -gt 0) {
+                $liveDesc = "metric=$($ipChk.items[0].InterfaceMetric), auto=$($ipChk.items[0].AutomaticMetric)"
+            }
+        }
+        throw "UNKNOWN/interrupted state on interface '$($snap.alias)' ($($snap.interface_guid)): status=$($snap.status), applied=$($snap.applied), live=($liveDesc); refusing to skip or auto-guess — manual verification required"
     }
-    if ($adQ.state -ne 'PRESENT' -or $adQ.items.Count -ne 1) {
-        throw "adapter with InterfaceGuid $($snap.interface_guid) (was '$($snap.alias)') not found or ambiguous (count=$($adQ.items.Count)); refusing alias-only restore"
-    }
-    $curAlias = $adQ.items[0].Name
 
-    $ipQ = Get-IPInterfaceByAliasTriState $curAlias
+    $resolvedAd = Resolve-UniqueAdapterByGuid $snap.interface_guid "restore metric for '$($snap.alias)'"
+    $curAlias = $resolvedAd.Name
+    $curIfIndex = [int]$resolvedAd.InterfaceIndex
+
+    $ipQ = Get-IPInterfaceByIndexTriState $curIfIndex
     if ($ipQ.state -ne 'PRESENT' -or $ipQ.items.Count -lt 1) {
-        throw "cannot read current IPv4 interface state for '$curAlias' ($($snap.interface_guid)): $($ipQ.error)"
+        throw "cannot read current IPv4 interface state for '$curAlias' (ifIndex=$curIfIndex, $($snap.interface_guid)): $($ipQ.error)"
     }
     $curIp = $ipQ.items[0]
 
@@ -529,10 +605,10 @@ function Restore-Metric($snap) {
     }
 
     if ($snap.before.automatic_metric -eq 'Enabled') {
-        Set-NetIPInterface -InterfaceAlias $curAlias -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction Stop
+        Set-NetIPInterface -InterfaceIndex $curIfIndex -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction Stop
         Write-Ok "$curAlias ($($snap.interface_guid)): automatic metric restored"
     } else {
-        Set-NetIPInterface -InterfaceAlias $curAlias -AddressFamily IPv4 -InterfaceMetric ([int]$snap.before.interface_metric) -ErrorAction Stop
+        Set-NetIPInterface -InterfaceIndex $curIfIndex -AddressFamily IPv4 -InterfaceMetric ([int]$snap.before.interface_metric) -ErrorAction Stop
         Write-Ok "$curAlias ($($snap.interface_guid)): interface metric restored to $($snap.before.interface_metric)"
     }
 }
@@ -540,18 +616,20 @@ function Restore-Metric($snap) {
 function Test-RestoredState($state, $failures) {
     $verified = $true
 
-    # 1. Verify all applied pinned routes are ABSENT in PersistentStore and ActiveStore.
-    foreach ($p in @($state.pinned_routes | Where-Object { $null -ne $_ -and $_.applied -eq $true })) {
-        $adQ = Get-AdapterByGuidTriState $p.interface_guid
-        if ($adQ.state -eq 'UNKNOWN') {
-            $failures.Add("verification failed: cannot query adapter GUID $($p.interface_guid) for route $($p.destination_prefix): $($adQ.error)")
+    # 1. Verify all non-planned pinned routes (applied OR interrupted applying/unknown) are confirmed clean.
+    foreach ($p in @($state.pinned_routes | Where-Object { $null -ne $_ -and -not (Test-IsCleanlyUnapplied $_) })) {
+        if ($p.applied -ne $true -or "$($p.status)" -ne 'applied') {
+            $failures.Add("verification failed: pinned route $($p.destination_prefix) has ambiguous/interrupted status='$($p.status)' (applied=$($p.applied)); manual inspection required")
             $verified = $false
             continue
         }
-        $expectedAliases = @($p.interface_alias)
-        if ($adQ.state -eq 'PRESENT' -and $adQ.items.Count -eq 1 -and $adQ.items[0].Name -ne $p.interface_alias) {
-            $expectedAliases += $adQ.items[0].Name
+        $adQ = Get-AdapterByGuidTriState $p.interface_guid
+        if ($adQ.state -ne 'PRESENT' -or $adQ.items.Count -ne 1) {
+            $failures.Add("verification failed: adapter identity unavailable or ambiguous for GUID $($p.interface_guid) on route $($p.destination_prefix) (state=$($adQ.state), count=$($adQ.items.Count))")
+            $verified = $false
+            continue
         }
+        $resolvedIfIndex = [int]$adQ.items[0].InterfaceIndex
 
         foreach ($store in @('PersistentStore', 'ActiveStore')) {
             $q = Get-RoutesForPrefixTriState $p.destination_prefix $store
@@ -562,18 +640,23 @@ function Test-RestoredState($state, $failures) {
             }
             if ($q.state -eq 'PRESENT') {
                 $still = @($q.items | Where-Object {
-                    ($expectedAliases -contains $_.InterfaceAlias) -and ($_.NextHop -eq $p.next_hop)
+                    ([int]$_.InterfaceIndex -eq $resolvedIfIndex) -and ($_.NextHop -eq $p.next_hop)
                 })
                 if ($still.Count -gt 0) {
-                    $failures.Add("verification failed: pinned route $($p.destination_prefix) via $($p.next_hop) is still present in $store")
+                    $failures.Add("verification failed: pinned route $($p.destination_prefix) via $($p.next_hop) (ifIndex=$resolvedIfIndex) is still present in $store")
                     $verified = $false
                 }
             }
         }
     }
 
-    # 2. Verify all applied interface metrics match their original before state.
-    foreach ($snap in @($state.interfaces | Where-Object { $null -ne $_ -and $_.applied -eq $true })) {
+    # 2. Verify all non-planned interface entries (applied OR interrupted applying/unknown).
+    foreach ($snap in @($state.interfaces | Where-Object { $null -ne $_ -and -not (Test-IsCleanlyUnapplied $_) })) {
+        if ($snap.applied -ne $true -or "$($snap.status)" -ne 'applied') {
+            $failures.Add("verification failed: interface '$($snap.alias)' ($($snap.interface_guid)) has ambiguous/interrupted status='$($snap.status)' (applied=$($snap.applied)); manual inspection required")
+            $verified = $false
+            continue
+        }
         $adQ = Get-AdapterByGuidTriState $snap.interface_guid
         if ($adQ.state -ne 'PRESENT' -or $adQ.items.Count -ne 1) {
             $failures.Add("verification failed: adapter GUID $($snap.interface_guid) not found after restore")
@@ -581,9 +664,10 @@ function Test-RestoredState($state, $failures) {
             continue
         }
         $curAlias = $adQ.items[0].Name
-        $ipQ = Get-IPInterfaceByAliasTriState $curAlias
+        $curIfIndex = [int]$adQ.items[0].InterfaceIndex
+        $ipQ = Get-IPInterfaceByIndexTriState $curIfIndex
         if ($ipQ.state -ne 'PRESENT' -or $ipQ.items.Count -lt 1) {
-            $failures.Add("verification failed: cannot read IPv4 interface '$curAlias' after restore: $($ipQ.error)")
+            $failures.Add("verification failed: cannot read IPv4 interface '$curAlias' (ifIndex=$curIfIndex) after restore: $($ipQ.error)")
             $verified = $false
             continue
         }
@@ -690,7 +774,7 @@ function Invoke-Apply($cfg) {
     $primarySnap   = Get-MetricSnapshot 'primary'   $cfg.primary_adapter   $cfg.primary_metric
     $secondarySnap = Get-MetricSnapshot 'secondary' $cfg.secondary_adapter $cfg.secondary_metric
 
-    if ($primarySnap.interface_guid.ToLowerInvariant() -eq $secondarySnap.interface_guid.ToLowerInvariant()) {
+    if ((ConvertTo-NormalizedGuid $primarySnap.interface_guid) -eq (ConvertTo-NormalizedGuid $secondarySnap.interface_guid)) {
         throw "Primary adapter '$($cfg.primary_adapter)' and secondary adapter '$($cfg.secondary_adapter)' share the same InterfaceGuid '$($primarySnap.interface_guid)'; refusing apply."
     }
 
@@ -768,15 +852,28 @@ function Invoke-Apply($cfg) {
             Write-Plan "Set-NetIPInterface '$($snap.alias)' -InterfaceMetric $targetMetric"
         } else {
             try {
-                Set-NetIPInterface -InterfaceAlias $snap.alias -AddressFamily IPv4 -InterfaceMetric ([int]$targetMetric) -ErrorAction Stop
+                $resolvedAd = Resolve-UniqueAdapterByGuid $snap.interface_guid "apply metric for '$($snap.alias)'"
+                $curIfIndex = [int]$resolvedAd.InterfaceIndex
+                $curAlias = $resolvedAd.Name
+                $snap.status = 'applying'
+                $snap.applied = $false
+                Write-JsonAtomicUpdate $StatePath $state
+
+                Set-NetIPInterface -InterfaceIndex $curIfIndex -AddressFamily IPv4 -InterfaceMetric ([int]$targetMetric) -ErrorAction Stop
+
+                $rbIp = Get-IPInterfaceByIndexTriState $curIfIndex
+                if ($rbIp.state -ne 'PRESENT' -or $rbIp.items.Count -lt 1 -or [int]$rbIp.items[0].InterfaceMetric -ne [int]$targetMetric) {
+                    throw "post-apply readback mismatch on '$curAlias' ($($snap.interface_guid)): expected metric $targetMetric"
+                }
                 $snap.applied = $true
                 $snap.applied_metric = [int]$targetMetric
                 $snap.status = 'applied'
                 Write-JsonAtomicUpdate $StatePath $state
-                Write-Ok "$($snap.alias): interface metric -> $targetMetric"
+                Write-Ok "$curAlias ($($snap.interface_guid)): interface metric -> $targetMetric (verified)"
             } catch {
-                $snap.status = 'failed'
-                Write-JsonAtomicUpdate $StatePath $state
+                $snap.status = 'unknown'
+                $snap.applied = $false
+                try { Write-JsonAtomicUpdate $StatePath $state } catch { }
                 throw
             }
         }
@@ -790,14 +887,33 @@ function Invoke-Apply($cfg) {
             Write-Plan "New-NetRoute $($d.destination_prefix) -InterfaceAlias '$($d.interface_alias)' -NextHop $($d.next_hop) -RouteMetric $($d.route_metric) -PolicyStore PersistentStore"
         } else {
             try {
-                New-NetRoute -DestinationPrefix $d.destination_prefix -InterfaceAlias $d.interface_alias -NextHop $d.next_hop -RouteMetric ([int]$d.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+                $resolvedAd = Resolve-UniqueAdapterByGuid $d.interface_guid "apply pinned route $($d.destination_prefix)"
+                $curIfIndex = [int]$resolvedAd.InterfaceIndex
+                $curAlias = $resolvedAd.Name
+                $d.status = 'applying'
+                $d.applied = $false
+                Write-JsonAtomicUpdate $StatePath $state
+
+                New-NetRoute -DestinationPrefix $d.destination_prefix -InterfaceIndex $curIfIndex -NextHop $d.next_hop -RouteMetric ([int]$d.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+
+                $rbRoute = Get-RoutesForPrefixTriState $d.destination_prefix 'PersistentStore'
+                $matched = @()
+                if ($rbRoute.state -eq 'PRESENT') {
+                    $matched = @($rbRoute.items | Where-Object {
+                        ([int]$_.InterfaceIndex -eq $curIfIndex) -and ($_.NextHop -eq $d.next_hop)
+                    })
+                }
+                if ($matched.Count -lt 1) {
+                    throw "post-apply readback failed: route $($d.destination_prefix) via $($d.next_hop) (ifIndex=$curIfIndex) not found in PersistentStore"
+                }
                 $d.applied = $true
                 $d.status = 'applied'
                 Write-JsonAtomicUpdate $StatePath $state
-                Write-Ok "$($d.destination_prefix) -> $($d.interface_alias) (gateway $($d.next_hop))"
+                Write-Ok "$($d.destination_prefix) -> $curAlias (ifIndex=$curIfIndex, gateway $($d.next_hop), verified)"
             } catch {
-                $d.status = 'failed'
-                Write-JsonAtomicUpdate $StatePath $state
+                $d.status = 'unknown'
+                $d.applied = $false
+                try { Write-JsonAtomicUpdate $StatePath $state } catch { }
                 throw
             }
         }
@@ -836,22 +952,26 @@ function Invoke-Rollback {
     $pinned = @($state.pinned_routes | Where-Object { $null -ne $_ })
     if ($pinned.Count -eq 0) { Write-Info 'none' }
     foreach ($p in $pinned) {
-        if ($p.applied -ne $true) {
+        if (Test-IsCleanlyUnapplied $p) {
             Write-Info "$($p.destination_prefix): not applied (status=$($p.status)); skipping"
             continue
         }
-
-        $adQ = Get-AdapterByGuidTriState $p.interface_guid
-        if ($adQ.state -eq 'UNKNOWN') {
-            $msg = "cannot resolve adapter GUID $($p.interface_guid) for route $($p.destination_prefix): $($adQ.error)"
+        if ($p.applied -ne $true -or "$($p.status)" -ne 'applied') {
+            $msg = "UNKNOWN/interrupted state on pinned route $($p.destination_prefix) (status=$($p.status), applied=$($p.applied)); refusing to skip or auto-guess — manual verification required"
             Write-Err2 $msg
             $failures.Add($msg)
             continue
         }
-        $matchAliases = @($p.interface_alias)
-        if ($adQ.state -eq 'PRESENT' -and $adQ.items.Count -eq 1 -and $adQ.items[0].Name -ne $p.interface_alias) {
-            $matchAliases += $adQ.items[0].Name
+
+        $adQ = Get-AdapterByGuidTriState $p.interface_guid
+        if ($adQ.state -ne 'PRESENT' -or $adQ.items.Count -ne 1) {
+            $msg = "Adapter identity unavailable or ambiguous for GUID $($p.interface_guid) (state=$($adQ.state), count=$($adQ.items.Count)); route $($p.destination_prefix) left unchanged."
+            Write-Err2 $msg
+            $failures.Add($msg)
+            continue
         }
+        $resolvedIfIndex = [int]$adQ.items[0].InterfaceIndex
+        $resolvedAlias = $adQ.items[0].Name
 
         foreach ($store in @('PersistentStore', 'ActiveStore')) {
             $rq = Get-RoutesForPrefixTriState $p.destination_prefix $store
@@ -865,17 +985,19 @@ function Invoke-Rollback {
                 continue
             }
             $rs = @($rq.items | Where-Object {
-                ($matchAliases -contains $_.InterfaceAlias) -and ($_.NextHop -eq $p.next_hop)
+                ([int]$_.InterfaceIndex -eq $resolvedIfIndex) -and
+                ($_.NextHop -eq $p.next_hop) -and
+                (-not ($_.PSObject.Properties.Name -contains 'RouteMetric') -or [int]$_.RouteMetric -eq [int]$p.route_metric)
             })
             foreach ($r in $rs) {
                 if ($DryRun) {
-                    Write-Plan "Remove-NetRoute $($p.destination_prefix) on '$($r.InterfaceAlias)' (gateway $($r.NextHop), store=$store)"
+                    Write-Plan "Remove-NetRoute $($p.destination_prefix) on '$resolvedAlias' (ifIndex=$resolvedIfIndex, gateway $($r.NextHop), store=$store)"
                 } else {
                     try {
-                        Remove-NetRoute -DestinationPrefix $p.destination_prefix -InterfaceIndex $r.InterfaceIndex -NextHop $r.NextHop -PolicyStore $store -Confirm:$false -ErrorAction Stop
-                        Write-Ok "removed $($p.destination_prefix) on $($r.InterfaceAlias) ($store)"
+                        Remove-NetRoute -DestinationPrefix $p.destination_prefix -InterfaceIndex $resolvedIfIndex -NextHop $r.NextHop -PolicyStore $store -Confirm:$false -ErrorAction Stop
+                        Write-Ok "removed $($p.destination_prefix) on $resolvedAlias (ifIndex=$resolvedIfIndex, $store)"
                     } catch {
-                        $msg = "could not remove pinned route $($p.destination_prefix) on $($r.InterfaceAlias) ($store): $($_.Exception.Message)"
+                        $msg = "could not remove pinned route $($p.destination_prefix) on $resolvedAlias ($store): $($_.Exception.Message)"
                         Write-Err2 $msg
                         $failures.Add($msg)
                     }
@@ -888,8 +1010,8 @@ function Invoke-Rollback {
     Write-Host ''
     Write-Host '  [2/3] Restore interface metrics' -ForegroundColor White
     foreach ($snap in @($state.interfaces | Where-Object { $null -ne $_ })) {
-        if ($snap.applied -ne $true) {
-            Write-Info "$($snap.alias): unchanged by apply; skipping"
+        if (Test-IsCleanlyUnapplied $snap) {
+            Write-Info "$($snap.alias): unchanged by apply (status=$($snap.status)); skipping"
             continue
         }
         if ($DryRun) {
