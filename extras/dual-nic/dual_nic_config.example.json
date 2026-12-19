@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to dual_nic_config.json and replace adapter names / prefixes with your own. All IPs below are RFC 5737 documentation addresses.",
+  "primary_adapter": "Wi-Fi",
+  "secondary_adapter": "Ethernet",
+  "primary_metric": 10,
+  "secondary_metric": 9000,
+  "secondary_gateway": "198.51.100.1",
+  "route_metric": 1,
+  "pinned_prefixes": [
+    "203.0.113.53/32",
+    "192.0.2.1/32",
+    "198.51.100.0/24"
+  ],
+  "remove_secondary_ipv6_default_route": false
+}

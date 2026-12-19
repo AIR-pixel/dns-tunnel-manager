@@ -1,0 +1,519 @@
+# -*- coding: utf-8 -*-
+"""针对三项核心升级的单元测试：
+1. 并发 DNS Resolver 测速与自动优选（真实本地回环 Mock UDP DNS 服务器）
+2. 代际防误杀（GenerationGuard + Tunnel + tun_guard 跨进程状态校验）
+3. SOCKS5 聚合器 EWMA 延迟感知选路与自动熔断隔离/半开恢复（真实本地回环 TCP 服务器）
+"""
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+import socks_aggregator
+import tun_guard
+from gui_core import resolver_bench
+from gui_core import tunnel as tunnelmod
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class MockUDPServer:
+    """本地回环 RFC 1035 UDP DNS 模拟服务端，支持配置延迟、RCODE、丢包和 EDNS0 OPT。"""
+
+    def __init__(self, delay_sec=0.0, rcode=0, drop=False, with_edns0=True, edns0_size=1232):
+        self.delay_sec = delay_sec
+        self.rcode = rcode
+        self.drop = drop
+        self.with_edns0 = with_edns0
+        self.edns0_size = edns0_size
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.stop_ev = threading.Event()
+        self.received = 0
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    @property
+    def spec(self):
+        return "127.0.0.1:%d" % self.port
+
+    def _build_reply(self, query):
+        tx_id = struct.unpack("!H", query[:2])[0]
+        # 提取原始 Question 段（从字节 12 到 QNAME 结束 + 4 字节 QTYPE/QCLASS）
+        pos = 12
+        while pos < len(query) and query[pos] != 0:
+            pos += 1 + query[pos]
+        q_end = min(len(query), pos + 5)
+        question = query[12:q_end]
+
+        flags = 0x8180 | (self.rcode & 0x0F)  # QR=1, RD=1, RA=1, RCODE
+        arcount = 1 if self.with_edns0 else 0
+        header = struct.pack("!HHHHHH", tx_id, flags, 1, 0, 0, arcount)
+        opt = (b"\x00" + struct.pack("!HHIH", 41, self.edns0_size, 0, 0)) if self.with_edns0 else b""
+        return header + question + opt
+
+    def _serve(self):
+        while not self.stop_ev.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.received += 1
+            if self.drop:
+                continue
+            if self.delay_sec > 0:
+                time.sleep(self.delay_sec)
+            try:
+                self.sock.sendto(self._build_reply(data), addr)
+            except OSError:
+                break
+
+    def close(self):
+        self.stop_ev.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=1)
+
+
+class ResolverBenchTests(unittest.TestCase):
+    def test_default_resolvers_are_public_only(self):
+        expected = {
+            "8.8.8.8:53",
+            "1.1.1.1:53",
+            "9.9.9.9:53",
+            "208.67.222.222:53",
+            "4.2.2.1:53",
+            "4.2.2.2:53",
+        }
+        self.assertEqual(set(resolver_bench.DEFAULT_RESOLVERS), expected)
+
+    def test_parse_resolver_variants(self):
+        self.assertEqual(resolver_bench.parse_resolver("8.8.8.8"), ("8.8.8.8", 53, "8.8.8.8:53"))
+        self.assertEqual(resolver_bench.parse_resolver("1.1.1.1:5353"), ("1.1.1.1", 5353, "1.1.1.1:5353"))
+        self.assertEqual(resolver_bench.parse_resolver("[::1]:5300"), ("::1", 5300, "[::1]:5300"))
+        with self.assertRaises(ValueError):
+            resolver_bench.parse_resolver("")
+        with self.assertRaises(ValueError):
+            resolver_bench.parse_resolver("8.8.8.8:99999")
+
+    def test_build_query_supports_a_ns_txt_and_edns0(self):
+        for qt, code in (("A", 1), ("NS", 2), ("TXT", 16)):
+            tx_id, pkt = resolver_bench.build_dns_query(
+                "t.example.com", qtype=qt, tx_id=0x1234, edns0=True, edns0_payload=1232)
+            self.assertEqual(tx_id, 0x1234)
+            hdr = struct.unpack("!HHHHHH", pkt[:12])
+            self.assertEqual(hdr[0], 0x1234)
+            self.assertEqual(hdr[2], 1)  # QDCOUNT
+            self.assertEqual(hdr[5], 1)  # ARCOUNT (OPT)
+            self.assertIn(b"\x01t\x07example\x03com\x00" + struct.pack("!HH", code, 1), pkt)
+            # OPT pseudo-record tail: root(0x00) + TYPE=41 + CLASS=1232 + TTL=0 + RDLEN=0
+            self.assertTrue(pkt.endswith(b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0)))
+
+        _, pkt_no_edns = resolver_bench.build_dns_query("example.com", qtype="A", edns0=False)
+        hdr = struct.unpack("!HHHHHH", pkt_no_edns[:12])
+        self.assertEqual(hdr[5], 0)
+
+    def test_concurrent_benchmark_ranks_fast_slow_noedns_servfail_timeout(self):
+        fast = MockUDPServer(delay_sec=0.0, rcode=0, with_edns0=True, edns0_size=1400)
+        slow = MockUDPServer(delay_sec=0.07, rcode=0, with_edns0=True, edns0_size=1232)
+        no_edns = MockUDPServer(delay_sec=0.0, rcode=0, with_edns0=False)
+        servfail = MockUDPServer(delay_sec=0.0, rcode=2, with_edns0=True)
+        timeout_srv = MockUDPServer(drop=True)
+        try:
+            results = resolver_bench.benchmark_resolvers(
+                resolvers=[timeout_srv.spec, servfail.spec, no_edns.spec, slow.spec, fast.spec],
+                domain="t.example.com",
+                qtype="TXT",
+                attempts=2,
+                timeout=0.18,
+                edns0=True,
+            )
+        finally:
+            for srv in (fast, slow, no_edns, servfail, timeout_srv):
+                srv.close()
+
+        self.assertEqual(len(results), 5)
+        by_spec = {r.resolver: r for r in results}
+
+        self.assertTrue(by_spec[fast.spec].ok)
+        self.assertTrue(by_spec[fast.spec].edns0_ok)
+        self.assertEqual(by_spec[fast.spec].edns0_udp_size, 1400)
+
+        self.assertTrue(by_spec[slow.spec].ok)
+        self.assertGreater(by_spec[slow.spec].median_ms, by_spec[fast.spec].median_ms)
+
+        self.assertTrue(by_spec[no_edns.spec].ok)
+        self.assertFalse(by_spec[no_edns.spec].edns0_ok)
+
+        self.assertFalse(by_spec[servfail.spec].ok)
+        self.assertEqual(by_spec[servfail.spec].rcode_name, "SERVFAIL")
+
+        self.assertFalse(by_spec[timeout_srv.spec].ok)
+        self.assertEqual(by_spec[timeout_srv.spec].error, "timeout")
+
+        # 排序：fast(+EDNS0) < slow(+EDNS0) < no_edns < failures
+        self.assertEqual(results[0].resolver, fast.spec)
+        self.assertEqual(results[1].resolver, slow.spec)
+        self.assertEqual(results[2].resolver, no_edns.spec)
+        self.assertEqual(resolver_bench.select_best_resolver(results).resolver, fast.spec)
+
+    def test_cli_entry_module_and_script(self):
+        srv = MockUDPServer(delay_sec=0.0, rcode=0, with_edns0=True, edns0_size=1232)
+        try:
+            r1 = subprocess.run(
+                [sys.executable, "-m", "src.gui_core.resolver_bench",
+                 "--resolvers", srv.spec, "--attempts", "1", "--timeout", "0.5", "--json"],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            data1 = json.loads(r1.stdout)
+            self.assertEqual(data1["best"]["resolver"], srv.spec)
+            self.assertTrue(data1["best"]["edns0_ok"])
+
+            r2 = subprocess.run(
+                [sys.executable, os.path.join(SRC, "gui_core", "resolver_bench.py"),
+                 "--resolvers", srv.spec, "--attempts", "1", "--timeout", "0.5", "--json"],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            data2 = json.loads(r2.stdout)
+            self.assertEqual(data2["best"]["resolver"], srv.spec)
+        finally:
+            srv.close()
+
+
+class GenerationGuardTests(unittest.TestCase):
+    def test_thread_safe_monotonic_generations(self):
+        guard = tunnelmod.GenerationGuard()
+        collected = []
+        lock = threading.Lock()
+
+        def worker():
+            local = [guard.next_generation() for _ in range(50)]
+            with lock:
+                collected.extend(local)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(collected), 400)
+        self.assertEqual(len(set(collected)), 400)
+        self.assertEqual(guard.current, 400)
+        self.assertTrue(guard.is_current(400))
+        self.assertFalse(guard.is_current(399))
+
+    def test_tunnel_stale_generation_cannot_stop_or_restart_newer_generation(self):
+        tun = tunnelmod.Tunnel(lambda m: None)
+        g1 = tun.guard.next_generation()
+        stopped = []
+
+        class FakeProc:
+            def terminate(self):
+                stopped.append("term")
+            def wait(self, timeout=2):
+                pass
+            def kill(self):
+                stopped.append("kill")
+
+        tun.clients = [(7001, FakeProc())]
+        g2 = tun.guard.next_generation()
+
+        # 旧代际 g1 的停止请求必须被拒绝，不能误杀 g2 的进程
+        self.assertFalse(tun.stop_if_current(g1, quiet=True))
+        self.assertEqual(stopped, [])
+        self.assertEqual(len(tun.clients), 1)
+
+        # 旧代际 g1 的自动重建请求必须被拒绝
+        ok, msg = tun.start(2, expected_gen=g1)
+        self.assertFalse(ok)
+        self.assertIn("代际", msg)
+        self.assertEqual(tun.generation, g2)
+
+        # 当前代际 g2 可以正常停止并推进代际
+        self.assertTrue(tun.stop_if_current(g2, quiet=True))
+        self.assertEqual(stopped, ["term"])
+        self.assertEqual(tun.clients, [])
+        self.assertEqual(tun.generation, g2 + 1)
+
+    def test_tunnel_set_resolver_overrides_client_argv(self):
+        captured = {}
+
+        def fake(cmd, log=None, **kw):
+            captured["cmd"] = list(cmd)
+            return object()
+
+        orig = tunnelmod.popen
+        tunnelmod.popen = fake
+        try:
+            tun = tunnelmod.Tunnel(lambda m: None)
+            tun.set_resolver("1.1.1.1:53")
+            tun._start_client(7001)
+        finally:
+            tunnelmod.popen = orig
+
+        idx = captured["cmd"].index("--resolver")
+        self.assertEqual(captured["cmd"][idx + 1], "1.1.1.1:53")
+
+    def test_tun_guard_skips_cleanup_for_stale_generation(self):
+        with tempfile.TemporaryDirectory() as d:
+            state_path = os.path.join(d, ".tun_state.json")
+            tun_guard.write_tun_generation(1, state_path=state_path)
+            self.assertEqual(tun_guard.read_tun_generation(state_path), 1)
+
+            # 模拟快速重启 TUN：代际推进到 2
+            tun_guard.write_tun_generation(2, state_path=state_path)
+            cleaned = []
+
+            # 代际 1 的旧看门狗不得清理代际 2 的 TUN
+            ran = tun_guard.guarded_cleanup(1, state_path=state_path,
+                                            cleanup_fn=lambda: cleaned.append(1))
+            self.assertFalse(ran)
+            self.assertEqual(cleaned, [])
+            self.assertEqual(tun_guard.read_tun_generation(state_path), 2)
+
+            # 代际 2 的当前看门狗正常清理
+            ran2 = tun_guard.guarded_cleanup(2, state_path=state_path,
+                                             cleanup_fn=lambda: cleaned.append(2))
+            self.assertTrue(ran2)
+            self.assertEqual(cleaned, [2])
+            self.assertFalse(os.path.exists(state_path))
+
+
+class AggregatorUpgradeTests(unittest.TestCase):
+    def _echo_server(self, delay_sec=0.0):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(32)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+
+                def echo(c=c):
+                    try:
+                        first = True
+                        while True:
+                            d = c.recv(65536)
+                            if not d:
+                                break
+                            if first and delay_sec > 0:
+                                time.sleep(delay_sec)
+                            first = False
+                            c.sendall(d)
+                    except Exception:
+                        pass
+                    finally:
+                        c.close()
+
+                threading.Thread(target=echo, daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+        return srv
+
+    def _roundtrip(self, port, payload=b"ping"):
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(payload)
+        c.shutdown(socket.SHUT_WR)
+        got = b""
+        c.settimeout(5)
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            got += d
+        c.close()
+        return got
+
+    def test_ewma_score_prefers_faster_route(self):
+        agg = socks_aggregator.Aggregator([7001, 7002], 0)
+        agg.ups[0].record_latency(120.0)  # slow
+        agg.ups[1].record_latency(15.0)   # fast
+
+        # 即使 fast 已有 3 条活跃连接 (4 * 15 = 60)，仍优于空闲但慢的 slow (1 * 120 = 120)
+        agg.ups[1].active = 3
+        self.assertEqual(agg.pick().port, 7002)
+
+        # 当 fast 活跃连接增至 8 条 (9 * 15 = 135 > 120)，开始向 slow 分流
+        agg.ups[1].active = 8
+        self.assertEqual(agg.pick().port, 7001)
+
+    def test_live_tcp_ewma_latency_preference(self):
+        fast = self._echo_server(delay_sec=0.0)
+        slow = self._echo_server(delay_sec=0.06)
+        fast_port = fast.getsockname()[1]
+        slow_port = slow.getsockname()[1]
+        listen = free_port()
+
+        agg = socks_aggregator.Aggregator([slow_port, fast_port], listen, quiet=True)
+        # 预设一次初始延迟以加速区分，再通过真实流量验证持续偏好 fast
+        agg.ups[0].record_latency(60.0)
+        agg.ups[1].record_latency(2.0)
+
+        threading.Thread(target=agg.run, daemon=True).start()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                s = socket.create_connection(("127.0.0.1", listen), timeout=0.2)
+                s.close()
+                break
+            except OSError:
+                time.sleep(0.05)
+
+        try:
+            for _ in range(6):
+                self.assertEqual(self._roundtrip(listen, b"hello"), b"hello")
+        finally:
+            agg.stop.set()
+            fast.close()
+            slow.close()
+
+        by_port = {u.port: u.snapshot() for u in agg.ups}
+        self.assertGreater(by_port[fast_port]["total"], by_port[slow_port]["total"])
+        self.assertLess(by_port[fast_port]["ewma_ms"], by_port[slow_port]["ewma_ms"])
+
+    def test_circuit_breaker_quarantine_and_half_open_recovery(self):
+        now = [100.0]
+        agg = socks_aggregator.Aggregator(
+            [7001, 7002], 0,
+            failure_threshold=2, cooldown_sec=10.0,
+            clock=lambda: now[0],
+        )
+        u_bad, u_good = agg.ups[0], agg.ups[1]
+
+        # 失败 1 次未达阈值，仍为 closed
+        u_bad.record_failure(now=now[0])
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "closed")
+        self.assertIn(u_bad, agg.pick_order(now=now[0]))
+
+        # 连续失败 2 次 -> 熔断隔离（open），pick_order 立即跳过
+        u_bad.record_failure(now=now[0])
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "open")
+        self.assertEqual([u.port for u in agg.pick_order(now=now[0])], [7002])
+
+        # 冷却期内依然跳过
+        now[0] = 109.9
+        self.assertEqual([u.port for u in agg.pick_order(now=now[0])], [7002])
+
+        # 冷却期满 -> half_open，放行单次探测且置于队首，避免被并发请求同时冲击
+        now[0] = 110.0
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "half_open")
+        self.assertEqual([u.port for u in agg.pick_order(now=now[0])], [7001, 7002])
+
+        # 单次占坑后，并发请求只走健康上游
+        self.assertTrue(u_bad.try_claim_half_open(now=now[0]))
+        self.assertFalse(u_bad.try_claim_half_open(now=now[0]))
+        self.assertEqual([u.port for u in agg.pick_order(now=now[0])], [7002])
+
+        # 若半开探测再次失败，立即重新隔离 cooldown_sec
+        u_bad.record_failure(now=now[0])
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "open")
+        self.assertEqual([u.port for u in agg.pick_order(now=now[0])], [7002])
+
+        # 再次冷却期满并探测成功 -> 恢复为 closed，清零 fails
+        now[0] = 120.5
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "half_open")
+        u_bad.record_success()
+        self.assertEqual(u_bad.circuit_state(now=now[0]), "closed")
+        self.assertEqual(u_bad.fails, 0)
+        self.assertIn(u_bad, agg.pick_order(now=now[0]))
+
+
+    def test_live_tcp_circuit_breaker_quarantine_and_recovery(self):
+        # 1) 初始一个可用上游 + 一个暂未监听的端口
+        live = self._echo_server(delay_sec=0.0)
+        live_port = live.getsockname()[1]
+        flaky_port = free_port()
+        listen = free_port()
+
+        agg = socks_aggregator.Aggregator(
+            [flaky_port, live_port], listen, quiet=True,
+            failure_threshold=2, cooldown_sec=0.25,
+        )
+        # 模拟 flaky_port 原本延迟更低、承担主流量，随后突然宕机
+        agg.ups[0].record_latency(1.0)
+        agg.ups[1].record_latency(50.0)
+        threading.Thread(target=agg.run, daemon=True).start()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                s = socket.create_connection(("127.0.0.1", listen), timeout=0.2)
+                s.close()
+                break
+            except OSError:
+                time.sleep(0.05)
+
+        recovered_srv = None
+        try:
+            # 触发 2 次连不上 flaky_port -> 自动故障转移到 live_port，同时 flaky_port 熔断隔离
+            for _ in range(2):
+                self.assertEqual(self._roundtrip(listen, b"ok"), b"ok")
+            self.assertEqual(agg.ups[0].circuit_state(), "open")
+            fails_when_open = agg.ups[0].fails
+
+            # 隔离期内再发请求，flaky_port 被直接跳过，fails 不再增加
+            self.assertEqual(self._roundtrip(listen, b"skip"), b"skip")
+            self.assertEqual(agg.ups[0].fails, fails_when_open)
+
+            # 在 flaky_port 拉起真实回显服务，等待冷却期满
+            recovered_srv = socket.socket()
+            recovered_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            recovered_srv.bind(("127.0.0.1", flaky_port))
+            recovered_srv.listen(8)
+
+            def serve_recovered():
+                while True:
+                    try:
+                        c, _ = recovered_srv.accept()
+                    except OSError:
+                        return
+                    try:
+                        d = c.recv(4096)
+                        if d:
+                            c.sendall(d)
+                    finally:
+                        c.close()
+
+            threading.Thread(target=serve_recovered, daemon=True).start()
+            time.sleep(0.3)
+
+            # 冷却期满后的连接自动触发半开探测并成功归队
+            self.assertEqual(self._roundtrip(listen, b"back"), b"back")
+            self.assertEqual(agg.ups[0].circuit_state(), "closed")
+            self.assertEqual(agg.ups[0].fails, 0)
+            self.assertGreaterEqual(agg.ups[0].snapshot()["total"], 1)
+        finally:
+            agg.stop.set()
+            live.close()
+            if recovered_srv:
+                recovered_srv.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

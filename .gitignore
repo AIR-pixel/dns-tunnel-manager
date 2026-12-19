@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Bundled / downloaded binaries are never committed
+*.exe
+*.dll
+*.apk
+*.so
+*.bin
+bin/
+_tun/
+_slipstream_win/
+
+# User config and certificates
+config.json
+src/config.json
+src/singbox-tun-global.json
+*.pem
+*.key
+
+# Logs and runtime state
+*.log
+_logs/
+src/_logs/
+.tun_state.json
+.proxy_backup.json
+.proxy_all_backup.json
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Optional dual-NIC extension: local config and state snapshot
+extras/dual-nic/dual_nic_config.json
+extras/dual-nic/dual_nic_state.json
