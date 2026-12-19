@@ -153,6 +153,10 @@ For multi-homed Windows workstations connected to an external uplink on a primar
 
 This project is a client management tool for network transport research, education, and testing on networks you own or are authorized to use. Comply with applicable laws and network terms of service. Users bear full responsibility for their use of this software.
 
+## Acknowledgments
+
+Thanks to [@NovaJuly](https://github.com/NovaJuly) for helping with testing.
+
 ## License
 
 [MIT](LICENSE)
