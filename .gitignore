@@ -44,3 +44,4 @@ Thumbs.db
 # Optional dual-NIC extension: local config and state snapshot
 extras/dual-nic/dual_nic_config.json
 extras/dual-nic/dual_nic_state.json
+.dual_nic_router.lock
