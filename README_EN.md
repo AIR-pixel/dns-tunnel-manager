@@ -1,6 +1,6 @@
 # DNS Tunnel Manager (Experimental / Alpha)
 
-> **Experimental Status**: This project is currently **Experimental / Alpha** and is not yet recommended as a Stable release for elevated network modifications on production or remote-managed hosts. All pure-Python loopback/mock unit tests and Linux PowerShell 7.4 syntax + persistent-state fault-injection mock tests pass, while **real Windows 10/11 (Windows PowerShell 5.1 / PowerShell 7) host verification is still pending**.
+> **Experimental Status**: This project is currently **Experimental / Alpha** and is not yet recommended as a Stable release for elevated network modifications on production or remote-managed hosts. Pure-Python loopback/mock unit tests, Linux PowerShell 7.4 tests, and **native Windows 11 (`zh-CN`) Windows PowerShell 5.1 read-only prechecks + the full `77/77` unit & fault-injection suite (`0` skipped)** all pass (see [`docs/WINDOWS_VALIDATION.md`](docs/WINDOWS_VALIDATION.md)), while **elevated real network modifications/rollback and live TUN abnormal-termination recovery in an isolated snapshot VM are still pending**.
 
 A Windows runtime and client manager for DNS tunnels, designed to work with external binaries ([Slipstream](https://github.com/EndPositive/slipstream) and optionally `sing-box.exe`). The Python runtime requires **zero third-party Python packages** (100% Python 3.8+ standard library) and connects **Concurrent Resolver Auto-Bench → EWMA Latency-Aware Multi-Route Aggregation (with Circuit-Breaker Quarantine) → 3-Layer Health Probing & Generation-Guarded Self-Healing → Fail-Closed TUN State Guard**.
 
@@ -65,7 +65,7 @@ flowchart LR
    - `tun_guard.py` is an internal component managed by the GUI (launched by the GUI with `--parent`, `--generation`, and `--instance-id`; not meant as a standalone CLI). The GUI, watchdog, and cleanup script share an **OS-held cross-process file lock (`<state_path>.lock`, Windows `msvcrt.locking` / POSIX `flock`; released by the kernel if a process dies, so a leftover lock file never blocks later operations)** and a **fail-closed** ownership protocol (schema `version = 2`): each TUN launch allocates a monotonic generation token and unique UUID `instance_id`, refuses to clobber an existing active state file, and uses tri-state `pid_alive()` (never triggering destructive cleanup on `UNKNOWN`).
    - `stop-tun.ps1` requires explicit `-ExpectedGeneration` and `-ExpectedInstanceId` inside the lock, verifies both against `.tun_state.json` as well as process image name (`sing-box`/`sing_box`) and recorded `StartTime`, and treats unexpected `Get-Process` errors as `UNKNOWN` rather than "already exited". All adapter, route, DNS, and system-proxy checks remain **strictly read-only**, and non-elevated GUI sessions refuse to spawn unmanaged detached elevated TUN instances. TUN process-identity checks (generation, `instance_id`, `StartTime`) remain **experimental**: **native Windows host validation and abnormal-termination scenarios are still pending**.
    - Independent tunnel and TUN toggles, zero third-party runtime dependencies, fully relative path resolution, no auto-start entries.
-   - **Comprehensive unit & fault-injection test suite** (covering loopback mock UDP DNS, loopback mock TCP upstreams, fail-closed state validation, and PowerShell 7.4 persistent-state behavioral mock tests).
+   - **Comprehensive unit & fault-injection test suite** (77 tests covering loopback mock UDP DNS, loopback mock TCP upstreams, fail-closed state validation, and PowerShell 7 / Windows PowerShell 5.1 persistent-state behavioral mock tests).
 
 ## Layout
 
@@ -143,7 +143,7 @@ python -m pytest -q
 python -m unittest discover -s tests
 ```
 
-All pure-Python tests run cross-platform without Windows or external binaries. When PowerShell 7 (`pwsh`) is available, syntax validation and persistent-state behavioral mock tests for `dual_nic_router.ps1` and `stop-tun.ps1` run automatically as well.
+All pure-Python tests run cross-platform without Windows or external binaries. When PowerShell 7 (`pwsh`) or native Windows PowerShell 5.1 (`powershell`) is available, syntax validation and persistent-state behavioral mock tests for `dual_nic_router.ps1` and `stop-tun.ps1` run automatically as well (77 tests total; see [`docs/WINDOWS_VALIDATION.md`](docs/WINDOWS_VALIDATION.md)).
 
 ## Optional Extra: Dual-NIC Split Routing (`extras/dual-nic/`)
 

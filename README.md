@@ -1,6 +1,6 @@
 # DNS Tunnel Manager (Experimental / Alpha)
 
-> **实验状态声明（Experimental / Alpha）**：本项目目前处于实验阶段，不建议直接作为稳定版在重要办公或远程管理主机上以管理员权限运行网络修改功能。纯 Python 核心逻辑与本地回环集成测试、以及 Linux PowerShell 7.4 语法与故障注入模拟测试均已通过；**Windows 10/11 实机（Windows PowerShell 5.1 / PowerShell 7）网络修改与回滚尚未完成实机验证**，请先在可恢复快照的测试环境中只读预检。
+> **实验状态声明（Experimental / Alpha）**：本项目目前处于实验阶段，不建议直接作为稳定版在重要办公或远程管理主机上以管理员权限运行网络修改功能。纯 Python 核心逻辑与本地回环集成测试、Linux PowerShell 7.4 测试、以及 **Windows 11 原生 PowerShell 5.1 只读预检与全量 77/77 单元/故障注入测试（0 跳过）** 均已实机通过（详见 [`docs/WINDOWS_VALIDATION.md`](docs/WINDOWS_VALIDATION.md)）；**管理员权限下的真实网络修改/回滚与 TUN 异常终止恢复尚未在隔离快照 VM 完成实机验证**，请先在可恢复快照的测试环境中只读预检。
 
 Windows 下的 DNS 隧道运行时与客户端管理器，配合外部二进制 [Slipstream](https://github.com/EndPositive/slipstream) 客户端（以及可选的 `sing-box.exe`）使用。Python 代码部分**零第三方 Python 包依赖**（纯 Python 3.8+ 标准库），把 **Resolver 并发优选 → 延迟感知多路聚合（含熔断隔离）→ 三层健康探测与代际守卫自愈 → 受控 TUN 状态校验** 串成闭环。
 
@@ -64,7 +64,7 @@ flowchart LR
 4. **TUN 代际清理守护与便携运行（`tun_guard.py` + `stop-tun.ps1`）**
    - `tun_guard.py` 是由 GUI 管理的内部组件（由 GUI 携带 `--parent`、`--generation`、`--instance-id` 拉起，不作为独立命令行工具使用）。看门狗与清理脚本共用 **操作系统内核托管的跨进程文件锁（`<state_path>.lock`，Windows `msvcrt.locking` / POSIX `flock`；进程异常退出时由内核自动释放，残留锁文件不会阻塞后续操作）** 与 **fail-closed（默认拒绝）** 协议：启动时生成唯一 UUID `instance_id` 与代际号（`version = 2`），拒绝覆盖其他活动实例的状态文件；`pid_alive()` 采用三态查询（查询返回 `UNKNOWN` 时绝不触发破坏性清理）。调用 `stop-tun.ps1` 时显式传入 `-ExpectedGeneration` 与 `-ExpectedInstanceId`，脚本在锁内双重核验代际、`instance_id`、进程名（`sing-box`/`sing_box`）与 `StartTime` 后才终止已登记 PID，并将非 `ObjectNotFound` 的进程查询错误归类为 `UNKNOWN`；对网卡、路由、DNS 与系统代理均只做**只读诊断**，且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。TUN 进程身份校验（代际、`instance_id`、`StartTime`）仍属**实验性**实现：**原生 Windows 实机验证与 GUI / 看门狗异常终止场景的验证尚未完成**。
    - 隧道与 TUN 两个开关完全独立；所有路径按文件位置解析，零第三方运行时依赖，不写开机自启。
-   - **完整单元测试与故障注入套件**（含真实本地回环 Mock UDP DNS、Mock TCP 服务端、fail-closed 状态校验，以及 PowerShell 7.4 语法与回滚失败保快照模拟测试）。
+   - **完整单元测试与故障注入套件**（77 项测试，含真实本地回环 Mock UDP DNS、Mock TCP 服务端、fail-closed 状态校验，以及 PowerShell 7 / Windows PowerShell 5.1 语法与回滚失败保快照模拟测试）。
 
 ## 目录结构
 
@@ -190,7 +190,7 @@ python -m pytest -q
 python -m unittest discover -s tests
 ```
 
-所有纯 Python 单元测试均可跨平台运行，不需要 Windows 或隧道客户端二进制（无 tkinter 环境自动使用占位模块）；若环境安装了 PowerShell 7（`pwsh`），还会自动执行 `.ps1` 语法检查与双网卡回滚故障注入模拟测试。
+所有纯 Python 单元测试均可跨平台运行，不需要 Windows 或隧道客户端二进制（无 tkinter 环境自动使用占位模块）；在安装 PowerShell 7（`pwsh`）或 Windows 原生 PowerShell 5.1（`powershell`）的环境中，还会自动执行 `.ps1` 语法检查与故障注入模拟测试（共 77 项，详见 [`docs/WINDOWS_VALIDATION.md`](docs/WINDOWS_VALIDATION.md)）。
 
 ## 可选扩展：双网卡双路由分流 (`extras/dual-nic/`)
 
