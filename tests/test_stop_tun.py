@@ -24,10 +24,21 @@ STOP_TUN = os.path.join(ROOT, "src", "scripts", "stop-tun.ps1")
 
 
 def _find_pwsh():
-    for cand in (shutil.which("pwsh"), "/workspace/dtm-pwsh/pwsh"):
+    for cand in (
+        shutil.which("pwsh"),
+        shutil.which("powershell"),
+        "/workspace/dtm-pwsh/pwsh",
+    ):
         if cand and os.path.isfile(cand):
             return cand
     return None
+
+
+def _ps_base_args(exe):
+    args = [exe, "-NoProfile"]
+    if os.name == "nt":
+        args.extend(["-ExecutionPolicy", "Bypass"])
+    return args
 
 
 STOP_TUN_HARNESS_PS1 = r'''
@@ -123,7 +134,7 @@ class StopTunBehavioralTests(unittest.TestCase):
     def test_stop_tun_behavioral_contract(self):
         pwsh = _find_pwsh()
         if not pwsh:
-            self.skipTest("pwsh not installed in this environment")
+            self.skipTest("pwsh/powershell not installed in this environment")
 
         # 1. Syntax check
         parse_cmd = (
@@ -133,7 +144,7 @@ class StopTunBehavioralTests(unittest.TestCase):
             "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } }"
         )
         r_parse = subprocess.run(
-            [pwsh, "-NoProfile", "-Command", parse_cmd, STOP_TUN],
+            _ps_base_args(pwsh) + ["-Command", parse_cmd, STOP_TUN],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(r_parse.returncode, 0, r_parse.stdout + r_parse.stderr)
 

@@ -41,10 +41,21 @@ def _in_rfc5737(net):
 
 
 def _find_pwsh():
-    for cand in (shutil.which("pwsh"), "/workspace/dtm-pwsh/pwsh"):
+    for cand in (
+        shutil.which("pwsh"),
+        shutil.which("powershell"),
+        "/workspace/dtm-pwsh/pwsh",
+    ):
         if cand and os.path.isfile(cand):
             return cand
     return None
+
+
+def _ps_base_args(exe):
+    args = [exe, "-NoProfile"]
+    if os.name == "nt":
+        args.extend(["-ExecutionPolicy", "Bypass"])
+    return args
 
 
 def _initial_mock_system():
@@ -295,7 +306,7 @@ class DualNicConfigTests(unittest.TestCase):
     def test_powershell_syntax_and_persistent_state_fault_injection(self):
         pwsh = _find_pwsh()
         if not pwsh:
-            self.skipTest("pwsh not installed in this environment")
+            self.skipTest("pwsh/powershell not installed in this environment")
 
         # 1. Pure syntax check via PowerShell Parser
         parse_cmd = (
@@ -305,19 +316,19 @@ class DualNicConfigTests(unittest.TestCase):
             "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } }"
         )
         r = subprocess.run(
-            [pwsh, "-NoProfile", "-Command", parse_cmd, SCRIPT],
+            _ps_base_args(pwsh) + ["-Command", parse_cmd, SCRIPT],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, "PowerShell parse errors: " + r.stdout + r.stderr)
 
         def run_ps(harness, script_copy, cfg_path, mock_path, action, fault="none", dry_run=False):
-            cmd = [
-                pwsh, "-NoProfile", "-File", harness,
+            cmd = _ps_base_args(pwsh) + [
+                "-File", harness,
                 "-ScriptFile", script_copy, "-CfgFile", cfg_path,
                 "-MockStateFile", mock_path, "-Action", action, "-FaultMode", fault,
             ]
             if dry_run:
                 cmd.append("-DryRun")
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
 
         with tempfile.TemporaryDirectory() as tmp:
             script_copy = os.path.join(tmp, "dual_nic_router.ps1")
@@ -519,12 +530,12 @@ class DualNicConfigTests(unittest.TestCase):
             with open(mock_path, "w", encoding="utf-8") as f:
                 json.dump(initial_sys, f)
             holder = subprocess.Popen(
-                [pwsh, "-NoProfile", "-Command",
+                _ps_base_args(pwsh) + ["-Command",
                  "$fs = [System.IO.File]::Open('%s', [System.IO.FileMode]::OpenOrCreate, "
                  "[System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); "
                  "Write-Output 'LOCKED'; [Console]::Out.Flush(); Start-Sleep -Seconds 15; $fs.Dispose()"
                  % lock_path.replace("'", "''")],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             )
             try:
                 ready = holder.stdout.readline().strip()
