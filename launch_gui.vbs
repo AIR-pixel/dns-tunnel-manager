@@ -66,7 +66,7 @@ End If
 ' raise the UAC prompt without relying on ShellExecute.
 On Error Resume Next
 ps1 = sh.ExpandEnvironmentStrings("%TEMP%") & "\dns_tunnel_manager_launch.ps1"
-Set f = fso.CreateTextFile(ps1, True)
+Set f = fso.CreateTextFile(ps1, True, True)
 f.WriteLine "$py  = '" & Replace(pyw, "'", "''") & "'"
 f.WriteLine "$gui = '" & Replace(gui, "'", "''") & "'"
 f.WriteLine "$wd  = '" & Replace(src, "'", "''") & "'"

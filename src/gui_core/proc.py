@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""进程启动、按名列举、按命令行清扫、TUN 网卡清理。"""
+"""进程启动、状态查询与只读诊断。
+
+资源所有权原则：
+- 仅终止当前实例明确持有或登记的 PID；
+- 不按全局映像名、命令行子串或端口自动清扫未确认归属的进程；
+- 不按 Wintun / sing-tun 名称或描述自动禁用/删除网卡；
+- 外部命令查询失败时返回 ResourceState.UNKNOWN，绝不伪装成 ABSENT 或成功。
+"""
+import json
 import os
 import subprocess
 import tempfile
@@ -8,16 +16,23 @@ from gui_core.config import (
     CLIENT_DIR, CREATE_NO_WINDOW, IS_WIN, STARTUPINFO, STOP_TUN,
 )
 
-# 退出清扫：这些映像名能在 tasklist 里直接看到。
+# 仅用于只读诊断提示的候选特征，绝不用于自动强杀。
 IMAGE_LEFTOVERS = (
     "slipstream-client.exe",
 )
-# python.exe / pythonw.exe 的映像名是 python，脚本名只在命令行里。
 CMDLINE_NEEDLES = (
     "socks_aggregator.py",
     "http_bridge.py",
 )
 PYTHON_NAMES = ("python.exe", "pythonw.exe", "python", "pythonw")
+
+
+class ResourceState:
+    """外部系统资源查询三态结果，避免把查询失败误判为资源不存在。"""
+
+    PRESENT = "present"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
 
 
 def _hidden_kwargs():
@@ -27,7 +42,7 @@ def _hidden_kwargs():
 
 
 def _log_dir():
-    """日志目录：优先 client/_logs/，失败则退回临时目录。"""
+    """日志目录：优先 src/_logs/，失败则退回临时目录。"""
     for base in (CLIENT_DIR, tempfile.gettempdir()):
         d = os.path.join(base, "_logs")
         try:
@@ -88,18 +103,33 @@ def run_hidden(cmd, timeout, text=False):
     return subprocess.run(cmd, **kw)
 
 
-def pids_by_image(image_name, timeout=6):
-    """按映像名找 PID。非 Windows 或 tasklist 失败时返回空列表。"""
+def pids_by_image_state(image_name, timeout=6):
+    """按映像名查询 PID，返回 (ResourceState, pids)。
+
+    非 Windows 或 tasklist 执行失败时返回 (ResourceState.UNKNOWN, [])。
+    """
     if not IS_WIN:
-        return []
+        return ResourceState.UNKNOWN, []
     try:
-        out = run_hidden(
+        res = run_hidden(
             ["tasklist", "/NH", "/FO", "CSV", "/FI",
              "IMAGENAME eq " + image_name],
-            timeout=timeout, text=True).stdout
+            timeout=timeout, text=True)
     except Exception:
+        return ResourceState.UNKNOWN, []
+    if res.returncode != 0:
+        return ResourceState.UNKNOWN, []
+    pids = parse_tasklist_csv(res.stdout, image_name)
+    state = ResourceState.PRESENT if pids else ResourceState.ABSENT
+    return state, pids
+
+
+def pids_by_image(image_name, timeout=6):
+    """按映像名找 PID。非 Windows 或 tasklist 失败时返回空列表。"""
+    state, pids = pids_by_image_state(image_name, timeout=timeout)
+    if state != ResourceState.PRESENT:
         return []
-    return parse_tasklist_csv(out, image_name)
+    return pids
 
 
 def parse_tasklist_csv(text, image_name=None):
@@ -124,18 +154,14 @@ def parse_tasklist_csv(text, image_name=None):
 
 
 def kill_image(image_name, timeout=8):
-    """taskkill /F /IM。失败吞掉。"""
-    if not IS_WIN:
-        return False
-    try:
-        run_hidden(["taskkill", "/F", "/IM", image_name], timeout=timeout)
-        return True
-    except Exception:
-        return False
+    """已停用按全局映像名强杀，防止误伤同机其他实例或软件。"""
+    return False
 
 
 def kill_pid(pid, timeout=5):
-    """按 PID 强杀。当前进程和非法 PID 直接跳过。"""
+    """按明确归属的 PID 终止进程。当前进程和非法 PID 直接拒绝。"""
+    if isinstance(pid, bool):
+        return False
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -149,21 +175,46 @@ def kill_pid(pid, timeout=5):
         except Exception:
             return False
     try:
-        run_hidden(["taskkill", "/F", "/PID", str(pid)], timeout=timeout)
-        return True
+        res = run_hidden(["taskkill", "/F", "/PID", str(pid)], timeout=timeout)
+        return res.returncode == 0
     except Exception:
         return False
 
 
-def is_leftover_process(pid, name, cmdline, current_pid=None):
-    """判断一个进程是不是本程序拉起后该清掉的残留。
+def is_leftover_process(pid, name, cmdline, current_pid=None, owned_pids=None):
+    """判断一个进程是否属于当前实例明确登记的可清理进程。
 
-    绝不匹配 current_pid（默认是本进程）。GUI 自己的命令行含
-    tunnel_gui.py，也不匹配。socks_aggregator.py / http_bridge.py
-    跑在 python.exe / pythonw.exe 下，只看命令行。
+    为了防止误杀同机其他目录、其他软件或其他用户会话中的进程：
+    - 绝不匹配 current_pid 或非法 PID；
+    - GUI 自身命令行（tunnel_gui.py）永不匹配；
+    - 仅当 owned_pids 明确包含该 PID 时返回 True；未提供 owned_pids 时
+      一律返回 False（不按全局映像名或命令行子串猜测归属）。
     """
     if current_pid is None:
         current_pid = os.getpid()
+    if isinstance(pid, bool) or isinstance(current_pid, bool):
+        return False
+    try:
+        pid = int(pid)
+        current_pid = int(current_pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == current_pid:
+        return False
+    cmd_l = (cmdline or "").lower()
+    if "tunnel_gui.py" in cmd_l:
+        return False
+    if not owned_pids:
+        return False
+    return pid in {int(x) for x in owned_pids if not isinstance(x, bool)}
+
+
+def is_leftover_candidate(pid, name, cmdline, current_pid=None):
+    """只读诊断用：识别具有隧道特征的候选进程，绝不直接用于强杀。"""
+    if current_pid is None:
+        current_pid = os.getpid()
+    if isinstance(pid, bool) or isinstance(current_pid, bool):
+        return False
     try:
         pid = int(pid)
         current_pid = int(current_pid)
@@ -173,11 +224,11 @@ def is_leftover_process(pid, name, cmdline, current_pid=None):
         return False
     name_l = (name or "").strip().lower()
     cmd_l = (cmdline or "").lower()
+    if "tunnel_gui.py" in cmd_l:
+        return False
     for image in IMAGE_LEFTOVERS:
         if name_l == image.lower():
             return True
-    if "tunnel_gui.py" in cmd_l:
-        return False
     if name_l in PYTHON_NAMES:
         for needle in CMDLINE_NEEDLES:
             if needle.lower() in cmd_l:
@@ -186,46 +237,86 @@ def is_leftover_process(pid, name, cmdline, current_pid=None):
 
 
 def _cim_processes():
-    """Win32_Process → [(pid, name, cmdline), ...]。失败返回 []。"""
+    """Win32_Process -> [(pid, name, cmdline), ...]。失败返回 None。"""
     if not IS_WIN:
-        return []
+        return None
     ps = (
-        "Get-CimInstance Win32_Process | "
-        "Where-Object { $_.ProcessId } | "
-        "ForEach-Object { '{0}`t{1}`t{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }"
+        "$ErrorActionPreference = 'Stop'; "
+        "@(Get-CimInstance Win32_Process | "
+        "Select-Object ProcessId, Name, CommandLine) | "
+        "ConvertTo-Json -Compress"
     )
     try:
-        out = run_hidden(
+        res = run_hidden(
             ["powershell", "-NoProfile", "-Command", ps],
-            timeout=20, text=True).stdout
+            timeout=20, text=True)
     except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    raw = (res.stdout or "").strip()
+    if not raw:
         return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return None
     rows = []
-    for line in (out or "").splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) < 2 or not parts[0].strip().isdigit():
+    for item in data:
+        if not isinstance(item, dict):
             continue
-        cmd = parts[2] if len(parts) > 2 else ""
-        rows.append((int(parts[0].strip()), parts[1].strip(), cmd))
+        pid = item.get("ProcessId")
+        if isinstance(pid, bool):
+            continue
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            continue
+        rows.append((
+            pid_int,
+            str(item.get("Name") or "").strip(),
+            str(item.get("CommandLine") or ""),
+        ))
     return rows
 
 
 def list_processes():
-    """优先 CIM（带命令行）。CIM 不可用时退回映像名，python 脚本会漏掉。"""
+    """列出进程信息（仅用于只读诊断）。查询失败返回 []。"""
     rows = _cim_processes()
-    if rows:
+    if rows is not None:
         return rows
     found = []
     for image in IMAGE_LEFTOVERS:
-        for pid in pids_by_image(image, timeout=5):
-            found.append((pid, image, ""))
+        state, pids = pids_by_image_state(image, timeout=5)
+        if state == ResourceState.PRESENT:
+            for pid in pids:
+                found.append((pid, image, ""))
     return found
 
 
-def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None):
-    """退出兜底。processes / kill_fn 供测试注入，避免真的 taskkill。
+def diagnose_leftovers(processes=None, current_pid=None):
+    """只读诊断：返回未确认归属但具有隧道特征的候选进程列表。"""
+    if current_pid is None:
+        current_pid = os.getpid()
+    if processes is None:
+        processes = list_processes()
+    found = []
+    for pid, name, cmd in processes:
+        if is_leftover_candidate(pid, name, cmd, current_pid=current_pid):
+            found.append((int(pid), name, cmd))
+    return found
 
-    返回被杀掉的 PID 列表。current_pid 永远不会出现在里面。
+
+def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None,
+                    owned_pids=None):
+    """仅清理当前实例明确登记的 owned_pids；未确认归属的进程只报告不终止。
+
+    processes / kill_fn 供测试注入，避免真的 taskkill。
+    返回被终止的已登记 PID 列表。current_pid 永远不会出现在里面。
     """
     if current_pid is None:
         current_pid = os.getpid()
@@ -233,54 +324,58 @@ def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None):
         processes = list_processes()
     killer = kill_fn or kill_pid
     killed = []
+    unverified = []
     for pid, name, cmd in processes:
-        if not is_leftover_process(pid, name, cmd, current_pid):
-            continue
-        try:
-            if killer(pid):
-                killed.append(int(pid))
-                if log:
-                    log("清理残留 PID %d" % int(pid))
-        except Exception:
-            pass
+        if is_leftover_process(pid, name, cmd, current_pid=current_pid,
+                               owned_pids=owned_pids):
+            try:
+                if killer(pid):
+                    killed.append(int(pid))
+                    if log:
+                        log("已终止本实例登记进程 PID %d" % int(pid))
+            except Exception:
+                pass
+        elif is_leftover_candidate(pid, name, cmd, current_pid=current_pid):
+            unverified.append((int(pid), name))
+    if unverified and log:
+        summary = ", ".join("%s(%d)" % (n, p) for p, n in unverified)
+        log("检测到未确认归属的候选进程（仅报告，不自动终止）: " + summary)
     return killed
 
 
 def tun_adapter_cleanup_ps(stop_tun=None):
-    """停 sing-box 并卸 sing-tun/wintun 网卡。
+    """生成 TUN 清理/诊断的 PowerShell 命令片段。
 
-    stop_tun 给出 stop-tun.ps1 路径时，同一条命令里再跑 --tun-only。
-    管理员路径不传这个参数，随后单独调用脚本。
+    安全约束：
+    - 绝不按全局进程名强杀未知 sing-box；
+    - 绝不按 sing-tun / wintun 名称或描述自动禁用或删除网卡；
+    - 绝不调用非标准 cmdlet Remove-NetAdapter；
+    - 提供 stop_tun 路径时委托给 stop-tun.ps1 --tun-only（由脚本检查状态与归属）。
     """
-    body = (
-        "Get-Process sing-box -ErrorAction SilentlyContinue | Stop-Process -Force; "
-        "Start-Sleep -Milliseconds 800; "
-        "Get-NetAdapter -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InterfaceDescription -match 'sing-tun|wintun' } | "
-        "ForEach-Object { "
-        "Disable-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue; "
-        "Remove-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue }"
-    )
     if stop_tun:
-        body += "; & '%s' --tun-only" % stop_tun.replace("'", "''")
-        body += "; ipconfig /flushdns"
-    else:
-        body += "; ipconfig /flushdns | Out-Null"
-    return body
+        quoted = stop_tun.replace("'", "''")
+        return "& '%s' --tun-only; exit $LASTEXITCODE" % quoted
+    return (
+        "Write-Warning 'Adapter ownership is not verified; "
+        "no network adapters were modified.'; exit 3"
+    )
 
 
 def cleanup_tun_adapter(stop_tun=None, timeout=25):
-    """执行网卡清理。stop_tun 默认不带；需要和路由一起清时传入 STOP_TUN。"""
+    """执行受控的 TUN 清理脚本。仅当退出码为 0 时返回 True。"""
     ps = tun_adapter_cleanup_ps(stop_tun)
     try:
-        run_hidden(["powershell", "-NoProfile", "-Command", ps], timeout=timeout)
-        return True
+        res = run_hidden(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-Command", ps],
+            timeout=timeout)
+        return res.returncode == 0
     except Exception:
         return False
 
 
 def run_stop_tun(elevated_runas=None, timeout=20):
-    """调用 stop-tun.ps1 --tun-only。elevated_runas(cmd) 用于非管理员提权。"""
+    """调用 stop-tun.ps1 --tun-only。仅在返回码为 0（或提权发起成功）时返回 True。"""
     if not os.path.exists(STOP_TUN):
         return False
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -288,8 +383,8 @@ def run_stop_tun(elevated_runas=None, timeout=20):
     try:
         if elevated_runas:
             return bool(elevated_runas(cmd))
-        popen(cmd).wait(timeout=timeout)
-        return True
+        res = run_hidden(cmd, timeout=timeout)
+        return res.returncode == 0
     except Exception:
         return False
 
@@ -303,7 +398,7 @@ def is_admin():
 
 
 def runas(cmd_args):
-    """以管理员启动（触发 UAC）。返回 True 表示已发起。"""
+    """以管理员启动（触发 UAC）。返回 True 表示已发起（不代表命令已成功结束）。"""
     try:
         import ctypes
         exe = cmd_args[0]
@@ -315,17 +410,33 @@ def runas(cmd_args):
         return False
 
 
-def tun_adapter_left():
-    """是否还有 sing-tun / wintun 网卡。"""
+def tun_adapter_state():
+    """只读检查是否存在名称/描述含 sing-tun 或 wintun 的适配器。
+
+    返回 ResourceState.PRESENT / ABSENT / UNKNOWN。
+    注意：Wintun 并非本项目独占，结果仅用于诊断提示，不可直接作为删除依据。
+    """
+    if not IS_WIN:
+        return ResourceState.UNKNOWN
     ps = (
-        "Get-NetAdapter -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InterfaceDescription -match 'sing-tun|wintun' } | "
-        "Measure-Object | Select-Object -ExpandProperty Count"
+        "$ErrorActionPreference = 'Stop'; "
+        "@(Get-NetAdapter -IncludeHidden | "
+        "Where-Object { $_.InterfaceDescription -match 'sing-tun|wintun' }).Count"
     )
     try:
-        out = run_hidden(
+        res = run_hidden(
             ["powershell", "-NoProfile", "-Command", ps],
-            timeout=8, text=True).stdout
-        return out.strip().isdigit() and int(out.strip()) > 0
+            timeout=8, text=True)
     except Exception:
-        return False
+        return ResourceState.UNKNOWN
+    if res.returncode != 0:
+        return ResourceState.UNKNOWN
+    out = (res.stdout or "").strip()
+    if not out.isdigit():
+        return ResourceState.UNKNOWN
+    return ResourceState.PRESENT if int(out) > 0 else ResourceState.ABSENT
+
+
+def tun_adapter_left():
+    """兼容旧接口：仅当明确查询到存在时返回 True，查询失败返回 False。"""
+    return tun_adapter_state() == ResourceState.PRESENT

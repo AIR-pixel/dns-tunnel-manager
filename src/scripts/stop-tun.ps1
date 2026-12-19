@@ -1,232 +1,233 @@
-# stop-tun.ps1 -- Stop sing-box TUN, clean routes/DNS/proxy, kill leftover tunnel listeners.
+﻿#Requires -Version 5.1
+# stop-tun.ps1 -- Safe, ownership-verified TUN stop & read-only network diagnostics.
 # Run from an elevated (Administrator) PowerShell.
+#
+# Exit codes:
+#   0  - Completed without errors
+#   1  - Parameter or configuration error
+#   2  - Partial failure
+#   3  - Ownership unverified (refused destructive modification)
+#   5  - Insufficient privileges (not running as Administrator)
+#   10 - State or required Windows networking cmdlets unavailable
 
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+
 # This script lives in src/scripts/; runtime files live in src/.
 $scriptDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $logPath = Join-Path $scriptDir '.stop-tun.log'
-# --tun-only: only clean TUN routes/DNS/adapter; leave Slipstream tunnel alive
+$statePath = Join-Path (Join-Path $scriptDir '_logs') '.tun_state.json'
 $tunOnly = $args -contains '--tun-only'
-
-# ---- admin guard ----
-# 删路由 / 改 DNS / 杀提权进程都需要管理员。
-# 非管理员时静默失败最难排查，这里直接说清楚并退出。
-$__isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-
-if (-not $__isAdmin) {
-    $msg = @(
-        'stop-tun.ps1 needs administrator rights.',
-        '',
-        'Without elevation it cannot:',
-        '  - delete TUN routes',
-        '  - restore DNS settings',
-        '  - terminate an elevated sing-box process',
-        '',
-        'Run one of these instead:',
-        '  right-click > Run as administrator'
-    ) -join [Environment]::NewLine
-    Write-Host $msg -ForegroundColor Red
-    Add-Content -Path $logPath -Encoding UTF8 -Value (
-        '[{0}] [ERROR] not elevated, aborting' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-    exit 5
-}
 
 function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Msg
     Write-Host $line
-    Add-Content -Path $logPath -Value $line -Encoding UTF8
+    try {
+        Add-Content -Path $logPath -Value $line -Encoding UTF8
+    } catch {
+        Write-Warning ("Failed to write log file {0}: {1}" -f $logPath, $_.Exception.Message)
+    }
 }
 
-function Stop-PidSafe {
-    param([int]$ProcId, [string]$Why)
-    if ($ProcId -le 0 -or $ProcId -eq $PID) { return }
-    $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
-    if (-not $p) { return }
-    Write-Log ("kill {0} (PID {1}) - {2}" -f $p.ProcessName, $ProcId, $Why)
-    Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
+# ---- admin guard ----
+$__isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $__isAdmin) {
+    $msg = @(
+        'stop-tun.ps1 needs administrator rights.',
+        '',
+        'Without elevation it cannot:',
+        '  - stop an elevated sing-box process owned by this manager',
+        '  - inspect or clean verified TUN state',
+        '',
+        'Run from an elevated PowerShell (Run as administrator).'
+    ) -join [Environment]::NewLine
+    Write-Host $msg -ForegroundColor Red
+    Write-Log 'not elevated, aborting' 'ERROR'
+    exit 5
+}
+
+# ---- command availability pre-check ----
+$requiredCmds = @(
+    'Get-NetAdapter',
+    'Get-NetIPInterface',
+    'Get-NetRoute',
+    'Get-DnsClientServerAddress'
+)
+$missingCmds = @()
+foreach ($cmdName in $requiredCmds) {
+    if (-not (Get-Command -Name $cmdName -ErrorAction SilentlyContinue)) {
+        $missingCmds += $cmdName
+    }
+}
+if ($missingCmds.Count -gt 0) {
+    Write-Log ("required Windows networking cmdlets unavailable: {0}" -f ($missingCmds -join ', ')) 'ERROR'
+    exit 10
 }
 
 Write-Log ('==== stop-tun start (tunOnly={0}) ====' -f $tunOnly)
 
-# 1. sing-box (TUN owner)
-$sb = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(sing-box|sing_box)$' }
-if ($sb) {
-    foreach ($p in $sb) { Stop-PidSafe -ProcId $p.Id -Why 'sing-box TUN' }
+$failures = New-Object 'System.Collections.Generic.List[string]'
+$ownershipUnverified = $false
+
+# ---- 1. Load ownership state (fail-closed) ----
+$state = $null
+if (Test-Path -LiteralPath $statePath) {
+    try {
+        $rawState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8
+        $state = $rawState | ConvertFrom-Json
+    } catch {
+        Write-Log ("state file unreadable or corrupt ({0}): {1}" -f $statePath, $_.Exception.Message) 'ERROR'
+        exit 10
+    }
 } else {
-    Write-Log 'no sing-box process running'
-}
-Start-Sleep -Milliseconds 800
-
-# 2. leftover workspace tunnel processes (aggregator / bridge / supervisor / guard / dnstt / slipstream)
-$patterns = 'socks_aggregator\.py|http_bridge\.py|tunnel_supervisor\.py|slipstream_up\.py|dnstt-client|slipstream-client'
-$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -and
-    $_.Name -match '^(python|pythonw|dnstt-client|slipstream-client).*' -and
-    $_.CommandLine -match $patterns
-}
-if (-not $tunOnly) {
-    foreach ($p in $procs) {
-        Stop-PidSafe -ProcId ([int]$p.ProcessId) -Why 'leftover tunnel process'
-    }
+    Write-Log ("no state file found at {0}; refusing destructive global cleanup" -f $statePath) 'WARN'
+    $ownershipUnverified = $true
 }
 
-# 3. listeners on tunnel ports (7000-7100 aggregator/clients, 8080 bridge, 10809 sing-box mixed)
-$ports = @(7000..7100) + @(8080, 10809)
-if (-not $tunOnly) {
-    $conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.LocalPort }
-    foreach ($c in $conns) {
-        $owner = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
-        if ($owner -and $owner.ProcessName -match '^(python|pythonw|sing-box|sing_box|dnstt-client|slipstream-client)') {
-            Stop-PidSafe -ProcId $owner.Id -Why ("listener on port {0}" -f $c.LocalPort)
-        }
-    }
-}
-Start-Sleep -Milliseconds 500
-
-# 4. remove TUN adapter if it survived
-$tunAdapters = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -match 'sing-box|singbox|sing-tun|wintun' -or $_.InterfaceDescription -match 'sing-tun|Wintun|sing-box'
-}
-foreach ($a in $tunAdapters) {
-    Write-Log ("disable TUN adapter: {0} ({1})" -f $a.Name, $a.InterfaceDescription)
-    Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction SilentlyContinue
-}
-
-# 5. remove TUN routes (including stale 172.19.0.0/30 from singbox-tun.json)
-$routes = Get-NetRoute -ErrorAction SilentlyContinue | Where-Object {
-    $_.InterfaceAlias -match 'sing-box|singbox|wintun|^tun' -or
-    $_.NextHop -eq '172.19.0.1' -or
-    $_.DestinationPrefix -eq '172.19.0.0/30'
-}
-foreach ($r in $routes) {
-    Write-Log ("remove route {0} via {1} ({2})" -f $r.DestinationPrefix, $r.NextHop, $r.InterfaceAlias)
-    Remove-NetRoute -DestinationPrefix $r.DestinationPrefix -InterfaceIndex $r.InterfaceIndex -NextHop $r.NextHop -Confirm:$false -ErrorAction SilentlyContinue
-}
-
-# 6. reset DNS only where it points at the TUN subnet 172.19.0.x
-$dnsIfaces = Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
-    $_.ServerAddresses | Where-Object { $_ -match '^172\.19\.0\.' }
-}
-foreach ($d in $dnsIfaces) {
-    Write-Log ("reset DNS to DHCP on interface: {0}" -f $d.InterfaceAlias)
-    & netsh interface ipv4 set dnsservers name="$($d.InterfaceAlias)" source=dhcp | Out-Null
-}
-
-# 7. WinINET / WinHTTP / env proxy cleanup (only if pointing at our local ports)
-$regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-$cur = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
-$curServer = [string]$cur.ProxyServer
-$curPac = [string]$cur.AutoConfigURL
-$isOurs = ($curServer -match '127\.0\.0\.1:(7000|8080|10809)') -or ($curPac -match '127\.0\.0\.1')
-if ($tunOnly) {
-    Write-Log 'tun-only: keep system proxy (Slipstream tunnel still running)'
-} elseif ($isOurs) {
-    $backupFile = Join-Path $scriptDir '.proxy_all_backup.json'
-    if (-not (Test-Path $backupFile)) {
-        $backupFile = Join-Path $scriptDir '.proxy_backup.json'
-    }
-    $restored = $false
-    if (Test-Path $backupFile) {
+# ---- 2. Stop only verified sing-box PID from state (never global kill by image/port) ----
+if ($state -and $state.PSObject.Properties.Name -contains 'pid' -and $state.pid) {
+    $ownedPid = 0
+    if ([int]::TryParse("$($state.pid)", [ref]$ownedPid) -and $ownedPid -gt 0 -and $ownedPid -ne $PID) {
         try {
-            $b = Get-Content -Path $backupFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            Set-ItemProperty -Path $regPath -Name 'ProxyEnable' -Value ([int]$b.ProxyEnable) -Type DWord
-            if ($null -ne $b.ProxyServer) {
-                Set-ItemProperty -Path $regPath -Name 'ProxyServer' -Value ([string]$b.ProxyServer) -Type String
+            $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
+            if ($proc) {
+                if ($proc.ProcessName -match '^(sing-box|sing_box)$') {
+                    Write-Log ("stopping owned sing-box process PID {0}" -f $ownedPid)
+                    Stop-Process -Id $ownedPid -Force -ErrorAction Stop
+                    Start-Sleep -Milliseconds 800
+                } else {
+                    Write-Log ("recorded PID {0} is now '{1}', not sing-box; skipping termination" -f $ownedPid, $proc.ProcessName) 'WARN'
+                    $ownershipUnverified = $true
+                }
             } else {
-                Remove-ItemProperty -Path $regPath -Name 'ProxyServer' -ErrorAction SilentlyContinue
+                Write-Log ("owned sing-box PID {0} is no longer running" -f $ownedPid)
             }
-            if ($null -ne $b.ProxyOverride) {
-                Set-ItemProperty -Path $regPath -Name 'ProxyOverride' -Value ([string]$b.ProxyOverride) -Type String
-            }
-            if ($b.AutoConfigURL) {
-                Set-ItemProperty -Path $regPath -Name 'AutoConfigURL' -Value ([string]$b.AutoConfigURL) -Type String
-            } else {
-                Remove-ItemProperty -Path $regPath -Name 'AutoConfigURL' -ErrorAction SilentlyContinue
-            }
-            $restored = $true
-            Write-Log ("WinINET restored from {0}: ProxyEnable={1} ProxyServer={2}" -f (Split-Path -Leaf $backupFile), $b.ProxyEnable, $b.ProxyServer)
-            Remove-Item -Path $backupFile -Force -ErrorAction SilentlyContinue
-            Write-Log ("removed backup {0}" -f (Split-Path -Leaf $backupFile))
         } catch {
-            Write-Log ("proxy backup parse failed: {0}" -f $_.Exception.Message) 'WARN'
+            $msg = "failed to stop owned sing-box PID {0}: {1}" -f $ownedPid, $_.Exception.Message
+            Write-Log $msg 'ERROR'
+            $failures.Add($msg)
         }
+    } else {
+        Write-Log ("invalid PID in state file; skipping process termination") 'WARN'
+        $ownershipUnverified = $true
     }
-    if (-not $restored) {
-        Set-ItemProperty -Path $regPath -Name 'ProxyEnable' -Value 0 -Type DWord
-        Remove-ItemProperty -Path $regPath -Name 'ProxyServer' -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $regPath -Name 'AutoConfigURL' -ErrorAction SilentlyContinue
-        Write-Log 'WinINET proxy disabled and ProxyServer cleared'
-    }
-    Add-Type -Namespace WinInetNative -Name Api -MemberDefinition '[DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);' -ErrorAction SilentlyContinue
-    [WinInetNative.Api]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null
-    [WinInetNative.Api]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null
 } else {
-    Write-Log ("WinINET proxy not ours, leave untouched (ProxyEnable={0} ProxyServer={1})" -f $cur.ProxyEnable, $curServer)
+    Write-Warning 'Process ownership is not verified; no processes were terminated by image name or port.'
+    Write-Log 'no verified PID in state file; skipping global process/port termination' 'WARN'
+    $ownershipUnverified = $true
 }
 
-$winhttp = (& netsh winhttp show proxy 2>&1 | Out-String)
-if (-not $tunOnly -and $winhttp -match '127\.0\.0\.1:(7000|8080|10809)') {
-    & netsh winhttp reset proxy | Out-Null
-    Write-Log 'WinHTTP proxy reset to direct'
-}
-
-# Write env vars straight to HKCU\Environment (no per-variable broadcast; the
-# .NET SetEnvironmentVariable call broadcasts WM_SETTINGCHANGE synchronously and
-# blocks ~4s per var, or forever if a top-level window is hung).
-$envNames = @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy')
-$clearedAny = $false
-$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-if ($tunOnly) {
-    if ($envKey) { $envKey.Close() }
-} elseif ($envKey) {
-    foreach ($name in $envNames) {
-        $val = $envKey.GetValue($name)
-        if ($val -and ([string]$val) -match '127\.0\.0\.1:(7000|8080|10809)') {
-            $envKey.DeleteValue($name, $false)
-            $clearedAny = $true
-            Remove-Item -Path ("Env:{0}" -f $name) -ErrorAction SilentlyContinue
-            Write-Log ("cleared user env {0}" -f $name)
+# ---- 3. Adapter & route ownership check (never disable/remove unverified Wintun adapters) ----
+if ($state -and $state.PSObject.Properties.Name -contains 'adapter_guid' -and $state.adapter_guid) {
+    $targetGuid = [string]$state.adapter_guid
+    try {
+        $ownedAdapter = Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
+            $_.InterfaceGuid -eq $targetGuid
         }
-    }
-    $envKey.Close()
-} else {
-    Write-Log 'cannot open HKCU\Environment for write, skip env cleanup' 'WARN'
-}
-if ($clearedAny) {
-    Add-Type -Namespace Win32Native -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue
-    $res = [UIntPtr]::Zero
-    [Win32Native.User32]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 500, [ref]$res) | Out-Null
-}
-
-# 8. clear stale state files so guard/supervisor do not resurrect anything
-$stateFiles = if ($tunOnly) { @() } else { @('.tunnel_state.json', '.tunnel_heartbeat', '.slipstream_state.json', '.slipstream_heartbeat') }
-foreach ($f in $stateFiles) {
-    $p = Join-Path $scriptDir $f
-    if (Test-Path $p) {
-        Remove-Item -Path $p -Force -ErrorAction SilentlyContinue
-        Write-Log ("removed stale state file: {0}" -f $f)
-    }
-}
-
-# 9. verify
-Write-Log '---- verify ----'
-$leftSb = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(sing-box|sing_box)$' }
-if ($leftSb) { Write-Log ("sing-box still running: {0}" -f (($leftSb | ForEach-Object Id) -join ',')) 'WARN' } else { Write-Log 'sing-box: none' }
-$leftPort = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.LocalPort }
-if ($leftPort) { Write-Log ("listeners still on tunnel ports: {0}" -f (($leftPort | ForEach-Object { "{0}/{1}" -f $_.LocalPort, $_.OwningProcess }) -join ' ')) 'WARN' } else { Write-Log 'tunnel ports: none listening' }
-$def = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
-if ($def) {
-    Write-Log ("default route: {0} via {1} (ifIndex {2}, metric {3})" -f $def.InterfaceAlias, $def.NextHop, $def.InterfaceIndex, $def.RouteMetric)
-    if ($def.NextHop -eq '172.19.0.1' -or $def.InterfaceAlias -match 'sing-box|singbox|wintun') {
-        Write-Log 'default route still points at TUN - reconnect Wi-Fi / DHCP renew may be needed' 'WARN'
+        if ($ownedAdapter) {
+            foreach ($a in $ownedAdapter) {
+                Write-Log ("disabling verified owned adapter: {0} ({1})" -f $a.Name, $a.InterfaceGuid)
+                Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop
+            }
+        } else {
+            Write-Log ("verified owned adapter {0} is already absent" -f $targetGuid)
+        }
+    } catch {
+        $msg = "failed to clean verified adapter {0}: {1}" -f $targetGuid, $_.Exception.Message
+        Write-Log $msg 'ERROR'
+        $failures.Add($msg)
     }
 } else {
-    Write-Log 'no default route found' 'WARN'
+    Write-Warning 'Adapter ownership is not verified; no network adapters or routes were modified.'
+    Write-Log 'adapter ownership is not verified; skipping adapter/route modification (read-only diagnostics below)' 'WARN'
+    $ownershipUnverified = $true
 }
-$leftTun = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'sing-box|singbox|sing-tun|wintun' -or $_.InterfaceDescription -match 'sing-tun|Wintun|sing-box' }
-if ($leftTun) { Write-Log ("TUN adapter still present: {0}" -f (($leftTun | ForEach-Object Name) -join ',')) 'WARN' } else { Write-Log 'TUN adapter: none' }
-$cur2 = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
-Write-Log ("WinINET: ProxyEnable={0} ProxyServer={1}" -f $cur2.ProxyEnable, $cur2.ProxyServer)
+
+# ---- 4. DNS check (read-only: never force DHCP without an original DNS snapshot) ----
+try {
+    $tunDns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+        $_.ServerAddresses | Where-Object { $_ -match '^172.19.0.' }
+    })
+    if ($tunDns.Count -gt 0) {
+        $aliases = ($tunDns | ForEach-Object { $_.InterfaceAlias }) -join ', '
+        Write-Warning ("Interfaces with 172.19.0.x DNS detected ({0}); DNS was NOT modified because no original DNS snapshot exists." -f $aliases)
+        Write-Log ("DNS left unchanged (no original snapshot); interfaces referencing 172.19.0.x: {0}" -f $aliases) 'WARN'
+    } else {
+        Write-Log 'DNS diagnostic: no IPv4 interface points at 172.19.0.x'
+    }
+} catch {
+    $msg = "DNS inspection failed: {0}" -f $_.Exception.Message
+    Write-Log $msg 'ERROR'
+    $failures.Add($msg)
+}
+
+# ---- 5. System proxy notice (never modify unmanaged WinINET/WinHTTP/env proxy) ----
+Write-Log 'system proxy (WinINET / WinHTTP / user environment variables) is not owned by this script and was left unchanged'
+
+# ---- 6. Read-only verification & diagnostics ----
+Write-Log '---- read-only diagnostics ----'
+try {
+    $leftSb = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(sing-box|sing_box)$' })
+    if ($leftSb.Count -gt 0) {
+        Write-Log ("observed sing-box processes (read-only): {0}" -f (($leftSb | ForEach-Object Id) -join ',')) 'WARN'
+    } else {
+        Write-Log 'observed sing-box processes: none'
+    }
+} catch {
+    $failures.Add("process diagnostic failed: $($_.Exception.Message)")
+}
+
+try {
+    $ifMetrics = @{}
+    foreach ($iface in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop)) {
+        $ifMetrics[[int]$iface.InterfaceIndex] = [int]$iface.InterfaceMetric
+    }
+    $defCandidates = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object {
+        $im = if ($ifMetrics.ContainsKey([int]$_.InterfaceIndex)) { $ifMetrics[[int]$_.InterfaceIndex] } else { 0 }
+        [PSCustomObject]@{
+            InterfaceAlias  = $_.InterfaceAlias
+            InterfaceIndex  = [int]$_.InterfaceIndex
+            NextHop         = $_.NextHop
+            RouteMetric     = [int]$_.RouteMetric
+            InterfaceMetric = $im
+            TotalMetric     = [int]$_.RouteMetric + $im
+        }
+    } | Sort-Object TotalMetric)
+
+    if ($defCandidates.Count -gt 0) {
+        $def = $defCandidates[0]
+        Write-Log ("lowest-total-metric IPv4 default route candidate (route inspection only, not end-to-end connectivity proof): {0} via {1} (ifIndex {2}, routeMetric {3} + ifMetric {4} = total {5})" -f $def.InterfaceAlias, $def.NextHop, $def.InterfaceIndex, $def.RouteMetric, $def.InterfaceMetric, $def.TotalMetric)
+    } else {
+        Write-Log 'no IPv4 default route candidate found' 'WARN'
+    }
+} catch {
+    $msg = "default route diagnostic failed: {0}" -f $_.Exception.Message
+    Write-Log $msg 'ERROR'
+    $failures.Add($msg)
+}
+
+try {
+    $observedTun = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
+        $_.Name -match 'sing-box|singbox|sing-tun|wintun' -or $_.InterfaceDescription -match 'sing-tun|Wintun|sing-box'
+    })
+    if ($observedTun.Count -gt 0) {
+        Write-Log ("observed Wintun/sing-tun adapters (read-only, may belong to other software): {0}" -f (($observedTun | ForEach-Object Name) -join ',')) 'WARN'
+    } else {
+        Write-Log 'observed Wintun/sing-tun adapters: none'
+    }
+} catch {
+    $msg = "adapter diagnostic failed: {0}" -f $_.Exception.Message
+    Write-Log $msg 'ERROR'
+    $failures.Add($msg)
+}
+
 Write-Log '==== stop-tun done ===='
+
+if ($failures.Count -gt 0) {
+    Write-Log ("completed with {0} failure(s)" -f $failures.Count) 'ERROR'
+    exit 2
+}
+if ($ownershipUnverified) {
+    exit 3
+}
 exit 0

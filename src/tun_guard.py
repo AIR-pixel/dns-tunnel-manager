@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-tun_guard.py -- TUN 全局模式的看门狗与清理（含代际防误杀）
+tun_guard.py -- TUN 全局模式的看门狗与清理（含代际防误杀，fail-closed）
 
-问题：
-  1. sing-box TUN 以管理员权限运行，用户直接关窗口 / 任务管理器强杀后，
-     Wintun 网卡、路由、DNS 可能残留，机器断网。
-  2. 用户快速重启 TUN 时，旧代际 N 的看门狗可能在新代际 N+1 刚启动后才感知到
-     旧 sing-box 退出，若盲目执行清理会误伤新拉起的 TUN。
-
-做法：
-  独立看门狗（管理员）监控 sing-box 进程是否存在，并绑定启动代际号（--generation）；
-  sing-box 退出/被杀后，先核对状态文件中的当前代际号：
-  - 若代际号已更新（current > my_generation），说明已有新代际接管，直接跳过清理退出；
-  - 若仍为当前代际，才调用 stop-tun.ps1 --tun-only 清理 TUN 路由/DNS/适配器。
+安全原则：
+  1. 状态文件缺失、损坏、格式无效或代际号非法时，默认拒绝执行破坏性清理（fail-closed）。
+  2. 仅当 --generation 为正整数且与 .tun_state.json 中记录的代际号严格一致时，
+     才允许调用 stop-tun.ps1 --tun-only。
+  3. 仅当清理脚本返回退出码 0 时才移除状态文件；清理失败时保留状态文件并向上汇报失败。
 
 用法：
+    python tun_guard.py --parent 1234 --generation 1
     python tun_guard.py --watch-name sing-box --generation 1
-    python tun_guard.py --parent 1234
 """
 
 import argparse
@@ -69,6 +63,7 @@ except ImportError:
 STATE = os.path.join(HERE, "_logs", ".tun_state.json")
 LOG = os.path.join(HERE, "_logs", "tun_guard.log")
 IS_WIN = os.name == "nt"
+STATE_VERSION = 1
 
 if IS_WIN:
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -88,14 +83,38 @@ def log(msg):
         pass
 
 
-def write_tun_generation(gen, state_path=STATE):
-    """原子写入当前 TUN 代际号，供跨进程看门狗核对。"""
+def _parse_positive_int(val):
+    if isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def write_tun_generation(gen, state_path=STATE, pid=None, adapter_guid=None):
+    """原子写入当前 TUN 状态与代际号，供跨进程看门狗与清理脚本核对。
+
+    写入失败时向上抛出 OSError/ValueError，绝不静默吞错。
+    """
+    gen_int = _parse_positive_int(gen)
+    if gen_int is None:
+        raise ValueError("generation must be a positive integer")
     parent = os.path.dirname(os.path.abspath(state_path))
     os.makedirs(parent, exist_ok=True)
-    payload = json.dumps({
-        "generation": int(gen),
+    body = {
+        "version": STATE_VERSION,
+        "generation": gen_int,
         "updated_at": time.time(),
-    }, ensure_ascii=False)
+    }
+    if pid is not None:
+        pid_int = _parse_positive_int(pid)
+        if pid_int is not None:
+            body["pid"] = pid_int
+    if adapter_guid:
+        body["adapter_guid"] = str(adapter_guid)
+    payload = json.dumps(body, ensure_ascii=False)
     fd, tmp_path = tempfile.mkstemp(prefix=".tun_state_", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -109,38 +128,50 @@ def write_tun_generation(gen, state_path=STATE):
                 pass
 
 
-def read_tun_generation(state_path=STATE):
-    """读取当前 TUN 代际号；状态文件缺失或损坏时返回 None。"""
+def read_tun_state(state_path=STATE):
+    """读取完整 TUN 状态字典；缺失、损坏或非法时返回 None。"""
     if not state_path or not os.path.isfile(state_path):
         return None
     try:
         with open(state_path, encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and "generation" in data:
-            return int(data["generation"])
     except Exception:
         return None
-    return None
+    if not isinstance(data, dict):
+        return None
+    gen = _parse_positive_int(data.get("generation"))
+    if gen is None:
+        return None
+    data["generation"] = gen
+    return data
+
+
+def read_tun_generation(state_path=STATE):
+    """读取当前 TUN 代际号；状态文件缺失或损坏时返回 None。"""
+    data = read_tun_state(state_path)
+    if not data:
+        return None
+    return data["generation"]
 
 
 def should_cleanup_for_generation(expected_gen, state_path=STATE):
-    """判断代际 expected_gen 的看门狗是否仍有权执行清理。
+    """判断代际 expected_gen 的看门狗是否有权执行清理（严格 fail-closed）。
 
-    - expected_gen <= 0：兼容未传代际号的旧用法，允许清理。
-    - 状态文件不存在：允许清理（可能已被提前删除或异常退出）。
-    - 状态文件记录的代际号 != expected_gen：说明已有新代际启动/停止，禁止旧看门狗误伤。
+    - expected_gen 非法或 <= 0：拒绝清理（返回 False）。
+    - 状态文件不存在、损坏或不可读：拒绝清理（返回 False）。
+    - 状态文件记录的代际号 != expected_gen：说明已有新代际接管，拒绝清理。
     """
-    expected = int(expected_gen)
-    if expected <= 0:
-        return True
+    expected = _parse_positive_int(expected_gen)
+    if expected is None:
+        return False
     current = read_tun_generation(state_path)
     if current is None:
-        return True
+        return False
     return current == expected
 
 
 def pid_alive(pid):
-    if not pid:
+    if not pid or not IS_WIN:
         return False
     try:
         h = _k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))
@@ -155,19 +186,22 @@ def pid_alive(pid):
 
 
 def find_singbox_pids():
-    """Return PIDs of sing-box / sing_box processes."""
+    """Return PIDs of sing-box / sing_box processes, or None on query error."""
     if not IS_WIN:
-        return []
+        return None
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
-             "Get-Process -Name 'sing-box','sing_box' -ErrorAction SilentlyContinue | "
+             "$ErrorActionPreference = 'Stop'; "
+             "@(Get-Process -Name 'sing-box','sing_box' -ErrorAction SilentlyContinue) | "
              "ForEach-Object { $_.Id }"],
             capture_output=True, text=True, errors="replace",
             creationflags=CREATE_NO_WINDOW, timeout=20)
+        if r.returncode != 0:
+            return None
         return [int(x) for x in r.stdout.split() if x.strip().isdigit()]
     except Exception:
-        return []
+        return None
 
 
 def is_admin():
@@ -178,10 +212,10 @@ def is_admin():
 
 
 def cleanup():
-    """调用 stop-tun.ps1 --tun-only 清理 TUN 路由/DNS/适配器"""
+    """调用 stop-tun.ps1 --tun-only 执行受控清理，仅退出码为 0 时返回 True。"""
     if not os.path.exists(STOP_PS1):
         log("stop-tun.ps1 not found")
-        return
+        return False
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -189,22 +223,32 @@ def cleanup():
             capture_output=True, text=True, errors="replace",
             creationflags=CREATE_NO_WINDOW, timeout=180)
         log("stop-tun --tun-only rc={}".format(r.returncode))
+        if r.returncode != 0 and r.stderr:
+            log("stop-tun stderr: {}".format(r.stderr.strip()[:300]))
+        return r.returncode == 0
     except Exception as e:
         log("cleanup failed: {}".format(e))
+        return False
 
 
 def guarded_cleanup(expected_gen, state_path=STATE, cleanup_fn=None):
-    """带代际校验的清理入口：仅当代际未过期时执行 cleanup_fn 并移除状态文件。"""
+    """带代际校验的清理入口（fail-closed）：
+    仅当代际严格匹配时执行 cleanup_fn；仅当 cleanup_fn 未返回 False 时移除状态文件。
+    """
     if not should_cleanup_for_generation(expected_gen, state_path=state_path):
-        log("stale generation {} != current {}, skip cleanup".format(
+        log("skip cleanup (fail-closed): expected={} current={}".format(
             expected_gen, read_tun_generation(state_path)))
         return False
-    (cleanup_fn or cleanup)()
+    fn = cleanup_fn or cleanup
+    res = fn()
+    if res is False:
+        log("cleanup reported failure; preserving state file {}".format(state_path))
+        return False
     if should_cleanup_for_generation(expected_gen, state_path=state_path):
         try:
             os.remove(state_path)
-        except Exception:
-            pass
+        except Exception as e:
+            log("failed to remove state file {}: {}".format(state_path, e))
     return True
 
 
@@ -216,13 +260,17 @@ def main():
     ap.add_argument("--wait-start", type=int, default=60,
                     help="seconds to wait for watched process to appear")
     ap.add_argument("--generation", type=int, default=0,
-                    help="launch generation token; stale watchdogs skip cleanup")
+                    help="launch generation token (must be > 0); stale/missing state skips cleanup")
     ap.add_argument("--state-file", default=STATE,
                     help="path to generation state file")
     args = ap.parse_args()
 
     log("guard start parent={} watch={} gen={} admin={}".format(
         args.parent, args.watch_name, args.generation, is_admin()))
+
+    if _parse_positive_int(args.generation) is None:
+        log("invalid or missing --generation; refusing to arm watchdog")
+        return 1
 
     if args.parent:
         while pid_alive(args.parent):
@@ -232,15 +280,15 @@ def main():
         deadline = time.time() + args.wait_start
         pids = []
         while time.time() < deadline:
-            pids = find_singbox_pids()
-            if pids:
+            found = find_singbox_pids()
+            if found:
+                pids = found
                 break
             time.sleep(1)
         if not pids:
             log("watched process never appeared")
             return 0
         log("watching sing-box pids {}".format(pids))
-        # wait until none of the watched pids remain
         while True:
             time.sleep(2)
             if not any(pid_alive(p) for p in pids):
@@ -250,9 +298,9 @@ def main():
         log("no --parent or --watch-name given")
         return 1
 
-    guarded_cleanup(args.generation, state_path=args.state_file)
-    log("guard exit")
-    return 0
+    ok = guarded_cleanup(args.generation, state_path=args.state_file)
+    log("guard exit ok={}".format(ok))
+    return 0 if ok else 2
 
 
 if __name__ == "__main__":
