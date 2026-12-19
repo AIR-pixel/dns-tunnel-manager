@@ -81,13 +81,15 @@ class Tun:
         return miss
 
     def _remove_state_if_matching(self, gen, inst_id):
-        """调用方已持有 tun_state_lock；仅当状态仍属于 (gen, inst_id) 时删除。"""
+        """调用方已持有 tun_state_lock；仅当状态仍属于 (gen, inst_id) 时删除，失败时显式记录并返回错误。"""
         if should_cleanup_for_generation(gen, state_path=self.state_path, expected_instance_id=inst_id):
             try:
                 if os.path.isfile(self.state_path):
                     os.remove(self.state_path)
-            except OSError:
-                pass
+            except OSError as e:
+                self.log("[WARN] 删除 TUN 状态文件失败 (%s): %s" % (self.state_path, e))
+                return False, str(e)
+        return True, ""
 
     def on(self, socks_port=AGG_PORT):
         with self._lock:
@@ -150,13 +152,15 @@ class Tun:
                     try:
                         proc = popen([SINGBOX_EXE, "run", "-c", TUN_CONF])
                     except Exception as e:
-                        self._remove_state_if_matching(gen, inst_id)
-                        return False, "sing-box 启动失败: %s" % e
+                        rm_ok, rm_err = self._remove_state_if_matching(gen, inst_id)
+                        extra = "" if rm_ok else "（清理状态文件失败: %s）" % rm_err
+                        return False, "sing-box 启动失败: %s%s" % (e, extra)
 
                     time.sleep(1.5)
                     if confirmed_exited(proc):
-                        self._remove_state_if_matching(gen, inst_id)
-                        return False, "sing-box 立即退出（配置或权限问题）"
+                        rm_ok, rm_err = self._remove_state_if_matching(gen, inst_id)
+                        extra = "" if rm_ok else "（清理状态文件失败: %s）" % rm_err
+                        return False, "sing-box 立即退出（配置或权限问题）%s" % extra
 
                     start_iso = get_process_start_time_iso(proc.pid)
                     try:
@@ -183,8 +187,9 @@ class Tun:
                             self.proc = proc
                             self.instance_id = inst_id
                             return False, "无法更新 TUN 运行状态文件且未能确认终止 sing-box，已保留进程句柄: %s" % e
-                        self._remove_state_if_matching(gen, inst_id)
-                        return False, "无法更新 TUN 运行状态文件，已中止启动并终止 sing-box: %s" % e
+                        rm_ok, rm_err = self._remove_state_if_matching(gen, inst_id)
+                        extra = "" if rm_ok else "（清理状态文件失败: %s）" % rm_err
+                        return False, "无法更新 TUN 运行状态文件，已中止启动并终止 sing-box: %s%s" % (e, extra)
 
                     self.proc = proc
                     self.instance_id = inst_id
@@ -193,10 +198,12 @@ class Tun:
 
             # 释放跨进程锁后再启动看门狗，避免子进程竞争同一把锁
             guard_ok = True
+            # 守护进程监听当前 GUI 进程 PID（仅当 GUI 异常崩溃退出时由看门狗接管最终状态提交，
+            # 正常关闭时由 GUI Tun.off() 作为唯一最终状态提交者，彻底避免跨进程竞争）。
             try:
                 self.guard = popen([
                     sys.executable, TUN_GUARD_SCRIPT,
-                    "--parent", str(self.proc.pid),
+                    "--parent", str(os.getpid()),
                     "--generation", str(gen),
                     "--instance-id", inst_id,
                     "--state-file", self.state_path,

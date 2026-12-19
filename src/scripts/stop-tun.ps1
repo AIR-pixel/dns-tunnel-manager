@@ -3,10 +3,11 @@
 # Run from an elevated (Administrator) PowerShell.
 #
 # In this experimental release:
-#   - Acquires the shared cross-process lockfile (<StatePath>.lock) before reading state.
-#   - Requires explicit -ExpectedGeneration and -ExpectedInstanceId matching .tun_state.json (version=2).
-#   - ONLY stops the sing-box PID explicitly recorded in .tun_state.json (when still alive,
-#     matching process name sing-box/sing_box, AND matching process_start_time when recorded).
+#   - Acquires the shared OS-held exclusive lock (<StatePath>.lock, FileShare.None) before reading state.
+#   - Requires explicit -ExpectedGeneration (1..2147483647) and canonical UUID -ExpectedInstanceId matching .tun_state.json (version=2).
+#   - ONLY stops the sing-box PID explicitly recorded in .tun_state.json when status='running',
+#     PID is valid, process name matches sing-box/sing_box, AND recorded process_start_time matches live StartTime.
+#   - If status='starting' or identity fields (pid / process_start_time) are incomplete, refuses Stop-Process and stays read-only (exit 3).
 #   - Distinguishes process ABSENT (ObjectNotFound) from UNKNOWN query errors (never swallows
 #     arbitrary Get-Process errors as "already exited").
 #   - NEVER kills processes globally by image name or listening port.
@@ -63,6 +64,17 @@ function Test-StrictPositiveInt {
     return $false
 }
 
+function Test-StrictUuid {
+    param($Value)
+    if ($null -eq $Value -or -not ($Value -is [string])) { return $false }
+    $s = $Value.Trim()
+    if ($s -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+        return $false
+    }
+    $g = [Guid]::Empty
+    return [Guid]::TryParse($s, [ref]$g)
+}
+
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole(
@@ -77,18 +89,23 @@ function Enter-TunStateLock {
     }
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     while ($true) {
+        $fs = $null
         try {
             $fs = [System.IO.File]::Open(
                 $Path,
-                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileMode]::OpenOrCreate,
                 [System.IO.FileAccess]::ReadWrite,
                 [System.IO.FileShare]::None
             )
+            $fs.SetLength(0)
             $bytes = [System.Text.Encoding]::UTF8.GetBytes("pid=$PID;script=stop-tun;at=$((Get-Date).ToString('o'))")
             $fs.Write($bytes, 0, $bytes.Length)
             $fs.Flush()
             return $fs
         } catch {
+            if ($null -ne $fs) {
+                try { $fs.Dispose() } catch { }
+            }
             if ((Get-Date) -ge $deadline) {
                 throw "Timed out waiting for TUN state lock '$Path': $($_.Exception.Message)"
             }
@@ -100,12 +117,11 @@ function Enter-TunStateLock {
 function Exit-TunStateLock {
     param($Handle, [string]$Path)
     if ($null -ne $Handle) {
-        try { $Handle.Dispose() } catch { }
         try {
-            if (Test-Path -LiteralPath $Path) {
-                Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-            }
-        } catch { }
+            $Handle.Dispose()
+        } catch {
+            Write-Log ("failed to release TUN state lock '$Path': {0}" -f $_.Exception.Message) 'WARN'
+        }
     }
 }
 
@@ -119,11 +135,10 @@ function Get-ProcessByIdTriState {
         return [ordered]@{ state = 'PRESENT'; proc = $p; error = $null }
     } catch {
         $isNotFound = $false
-        if ($_.CategoryInfo -and $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+        $isObjNotFoundCat = ($_.CategoryInfo -and $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound)
+        if ($_.Exception -and $_.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.ProcessCommandException' -and $isObjNotFoundCat) {
             $isNotFound = $true
-        } elseif ($_.Exception -and $_.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.ProcessCommandException') {
-            $isNotFound = $true
-        } elseif ($_.Exception -and $_.Exception.Message -match 'Cannot find a process with the process identifier') {
+        } elseif ($isObjNotFoundCat -and $_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') {
             $isNotFound = $true
         }
         if ($isNotFound) {
@@ -157,7 +172,7 @@ function ConvertTo-UtcDateTimeOffset {
 function Test-ProcessStartTimeMatches {
     param($Proc, $ExpectedRaw)
     if ($null -eq $ExpectedRaw -or ("$ExpectedRaw".Trim() -eq '')) {
-        return [ordered]@{ ok = $true; reason = 'not_recorded'; unknown = $false }
+        return [ordered]@{ ok = $false; reason = 'missing_expected_start_time'; unknown = $false }
     }
     $expDto = ConvertTo-UtcDateTimeOffset $ExpectedRaw
     if ($null -eq $expDto) {
@@ -199,11 +214,11 @@ if (-not (Test-IsAdmin)) {
 }
 
 # ---- caller ownership parameter pre-check ----
-if ($ExpectedGeneration -le 0 -or -not $ExpectedInstanceId -or -not $ExpectedInstanceId.Trim()) {
-    Write-Log 'missing or invalid -ExpectedGeneration / -ExpectedInstanceId; refusing destructive cleanup (fail-closed)' 'ERROR'
+if (-not (Test-StrictPositiveInt $ExpectedGeneration) -or -not (Test-StrictUuid $ExpectedInstanceId)) {
+    Write-Log 'missing or invalid -ExpectedGeneration / -ExpectedInstanceId (canonical UUID required); refusing destructive cleanup (fail-closed)' 'ERROR'
     exit 3
 }
-$ExpectedInstanceId = $ExpectedInstanceId.Trim()
+$ExpectedInstanceId = $ExpectedInstanceId.Trim().ToLowerInvariant()
 
 # ---- command availability pre-check ----
 $requiredCmds = @(
@@ -270,8 +285,8 @@ try {
         Write-Log ("state file has invalid generation in {0}" -f $StatePath) 'ERROR'
         exit 10
     }
-    if (-not ($stateProps -contains 'instance_id') -or -not ($state.instance_id -is [string]) -or -not $state.instance_id.Trim()) {
-        Write-Log ("state file has missing or invalid instance_id in {0}" -f $StatePath) 'ERROR'
+    if (-not ($stateProps -contains 'instance_id') -or -not (Test-StrictUuid $state.instance_id)) {
+        Write-Log ("state file has missing or invalid UUID instance_id in {0}" -f $StatePath) 'ERROR'
         exit 10
     }
     if (-not ($stateProps -contains 'status') -or ("$($state.status)" -notin @('starting', 'running'))) {
@@ -280,13 +295,22 @@ try {
     }
 
     # Verify caller's expected generation AND instance_id against state file
-    if (([int]$state.generation -ne $ExpectedGeneration) -or ($state.instance_id.Trim() -ne $ExpectedInstanceId)) {
+    if (([int]$state.generation -ne $ExpectedGeneration) -or ($state.instance_id.Trim().ToLowerInvariant() -ne $ExpectedInstanceId)) {
         Write-Log ("ownership mismatch: state(gen={0}, inst={1}) != expected(gen={2}, inst={3}); refusing termination" -f $state.generation, $state.instance_id, $ExpectedGeneration, $ExpectedInstanceId) 'WARN'
         exit 3
     }
 
     # ---- 2. Stop ONLY verified sing-box PID from state (never global kill by image/port) ----
-    if ($stateProps -contains 'pid' -and (Test-StrictPositiveInt $state.pid) -and ([int]$state.pid -ne $PID)) {
+    $hasRecordedStart = ($stateProps -contains 'process_start_time' -and $null -ne $state.process_start_time -and ("$($state.process_start_time)".Trim() -ne ''))
+    if ("$($state.status)" -ne 'running') {
+        Write-Warning "TUN state status is '$($state.status)' (not 'running'); refusing destructive Stop-Process and preserving state for manual inspection."
+        Write-Log ("state status is '{0}' (not 'running'); refusing destructive Stop-Process" -f $state.status) 'WARN'
+        $ownershipUnverified = $true
+    } elseif (-not $hasRecordedStart) {
+        Write-Warning 'TUN state is missing process_start_time; refusing destructive Stop-Process to prevent PID-reuse mistakes.'
+        Write-Log 'state file missing process_start_time; refusing destructive Stop-Process' 'WARN'
+        $ownershipUnverified = $true
+    } elseif ($stateProps -contains 'pid' -and (Test-StrictPositiveInt $state.pid) -and ([int]$state.pid -ne $PID)) {
         $ownedPid = [int]$state.pid
         $pq = Get-ProcessByIdTriState -Id $ownedPid
         if ($pq.state -eq 'UNKNOWN') {
@@ -377,23 +401,35 @@ try {
     try {
         $ifMetrics = @{}
         foreach ($iface in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop)) {
-            $ifMetrics[[int]$iface.InterfaceIndex] = [int]$iface.InterfaceMetric
-        }
-        $defCandidates = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object {
-            $im = if ($ifMetrics.ContainsKey([int]$_.InterfaceIndex)) { $ifMetrics[[int]$_.InterfaceIndex] } else { 0 }
-            [PSCustomObject]@{
-                InterfaceAlias  = $_.InterfaceAlias
-                InterfaceIndex  = [int]$_.InterfaceIndex
-                NextHop         = $_.NextHop
-                RouteMetric     = [int]$_.RouteMetric
-                InterfaceMetric = $im
-                TotalMetric     = [int]$_.RouteMetric + $im
+            if ($null -ne $iface -and (Test-StrictPositiveInt $iface.InterfaceMetric)) {
+                $ifMetrics[[int]$iface.InterfaceIndex] = [int]$iface.InterfaceMetric
             }
-        } | Sort-Object TotalMetric)
+        }
+        $knownCandidates = @()
+        $unknownCandidates = @()
+        foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction Stop)) {
+            $idx = [int]$rt.InterfaceIndex
+            if ($ifMetrics.ContainsKey($idx)) {
+                $im = $ifMetrics[$idx]
+                $knownCandidates += [PSCustomObject]@{
+                    InterfaceAlias  = $rt.InterfaceAlias
+                    InterfaceIndex  = $idx
+                    NextHop         = $rt.NextHop
+                    RouteMetric     = [int]$rt.RouteMetric
+                    InterfaceMetric = $im
+                    TotalMetric     = [int]$rt.RouteMetric + $im
+                }
+            } else {
+                $unknownCandidates += $rt
+            }
+        }
+        $knownCandidates = @($knownCandidates | Sort-Object TotalMetric)
 
-        if ($defCandidates.Count -gt 0) {
-            $def = $defCandidates[0]
+        if ($knownCandidates.Count -gt 0) {
+            $def = $knownCandidates[0]
             Write-Log ("lowest-total-metric IPv4 default route candidate (route inspection only, not end-to-end connectivity proof): {0} via {1} (ifIndex {2}, routeMetric {3} + ifMetric {4} = total {5})" -f $def.InterfaceAlias, $def.NextHop, $def.InterfaceIndex, $def.RouteMetric, $def.InterfaceMetric, $def.TotalMetric)
+        } elseif ($unknownCandidates.Count -gt 0) {
+            Write-Log ("IPv4 default route candidate(s) found with UNKNOWN interface metric (excluded from min-metric comparison): count={0}" -f $unknownCandidates.Count) 'WARN'
         } else {
             Write-Log 'no IPv4 default route candidate found' 'WARN'
         }

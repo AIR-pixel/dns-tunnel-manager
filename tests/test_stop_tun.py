@@ -90,8 +90,9 @@ function Stop-Process {
     Save-Mock $m
 }
 
-function Disable-NetAdapter { throw 'FORBIDDEN: stop-tun.ps1 must NOT call Disable-NetAdapter' }
-function Remove-NetRoute    { throw 'FORBIDDEN: stop-tun.ps1 must NOT call Remove-NetRoute' }
+function Disable-NetAdapter         { throw 'FORBIDDEN: stop-tun.ps1 must NOT call Disable-NetAdapter' }
+function Remove-NetRoute            { throw 'FORBIDDEN: stop-tun.ps1 must NOT call Remove-NetRoute' }
+function Set-DnsClientServerAddress { throw 'FORBIDDEN: stop-tun.ps1 must NOT call Set-DnsClientServerAddress' }
 
 function Get-NetAdapter {
     param([switch]$IncludeHidden, $ErrorAction)
@@ -149,14 +150,21 @@ class StopTunBehavioralTests(unittest.TestCase):
                 src_text,
                 count=1,
             )
-            with open(script_copy, "w", encoding="utf-8") as df:
+            with open(script_copy, "w", encoding="utf-8-sig") as df:
                 df.write(src_text)
             harness = os.path.join(tmp, "harness.ps1")
             mock_file = os.path.join(tmp, "mock.json")
-            with open(harness, "w", encoding="utf-8") as f:
+            with open(harness, "w", encoding="utf-8-sig") as f:
                 f.write(STOP_TUN_HARNESS_PS1)
 
-            def run_case(state_path, processes, exp_gen=1, exp_inst="inst-uuid-1", fault_mode="none"):
+            u1 = "11111111-1111-4111-8111-111111111111"
+            u2 = "22222222-2222-4222-8222-222222222222"
+            u3 = "33333333-3333-4333-8333-333333333333"
+            u5 = "55555555-5555-4555-8555-555555555555"
+            u6 = "66666666-6666-4666-8666-666666666666"
+            u9 = "99999999-9999-4999-8999-999999999999"
+
+            def run_case(state_path, processes, exp_gen=1, exp_inst=u1, fault_mode="none"):
                 with open(mock_file, "w", encoding="utf-8") as f:
                     json.dump({"processes": processes, "killed_pids": []}, f)
                 res = subprocess.run(
@@ -189,7 +197,7 @@ class StopTunBehavioralTests(unittest.TestCase):
             # Case 2b: Unsupported version -> exit 10
             bad_ver = os.path.join(tmp, "bad_ver.json")
             with open(bad_ver, "w", encoding="utf-8") as f:
-                json.dump({"version": 1, "generation": 1, "instance_id": "inst-uuid-1", "status": "running", "pid": 5001}, f)
+                json.dump({"version": 1, "generation": 1, "instance_id": u1, "status": "running", "pid": 5001}, f)
             r2b, after2b = run_case(bad_ver, [{"Id": 5001, "ProcessName": "sing-box"}])
             self.assertEqual(r2b.returncode, 10, r2b.stdout + r2b.stderr)
             self.assertEqual(after2b["killed_pids"], [])
@@ -197,7 +205,7 @@ class StopTunBehavioralTests(unittest.TestCase):
             # Case 3: Valid version/gen/inst but missing PID (status=starting) -> exit 3
             no_pid = os.path.join(tmp, "no_pid.json")
             with open(no_pid, "w", encoding="utf-8") as f:
-                json.dump({"version": 2, "generation": 1, "instance_id": "inst-uuid-1", "status": "starting"}, f)
+                json.dump({"version": 2, "generation": 1, "instance_id": u1, "status": "starting"}, f)
             r3, after3 = run_case(no_pid, [{"Id": 5001, "ProcessName": "sing-box"}])
             self.assertEqual(r3.returncode, 3, r3.stdout + r3.stderr)
             self.assertEqual(after3["killed_pids"], [])
@@ -206,12 +214,12 @@ class StopTunBehavioralTests(unittest.TestCase):
             stale_gen = os.path.join(tmp, "stale_gen.json")
             with open(stale_gen, "w", encoding="utf-8") as f:
                 json.dump({
-                    "version": 2, "generation": 5, "instance_id": "inst-uuid-5",
+                    "version": 2, "generation": 5, "instance_id": u5,
                     "status": "running", "pid": 4010,
                 }, f)
             r4a, after4a = run_case(
                 stale_gen, [{"Id": 4010, "ProcessName": "sing-box"}],
-                exp_gen=4, exp_inst="inst-uuid-5",
+                exp_gen=4, exp_inst=u5,
             )
             self.assertEqual(r4a.returncode, 3, r4a.stdout + r4a.stderr)
             self.assertEqual(after4a["killed_pids"], [])
@@ -219,17 +227,18 @@ class StopTunBehavioralTests(unittest.TestCase):
             # Case 4b: Mismatched ExpectedInstanceId -> process untouched, exit 3
             r4b, after4b = run_case(
                 stale_gen, [{"Id": 4010, "ProcessName": "sing-box"}],
-                exp_gen=5, exp_inst="different-instance-uuid",
+                exp_gen=5, exp_inst=u9,
             )
             self.assertEqual(r4b.returncode, 3, r4b.stdout + r4b.stderr)
             self.assertEqual(after4b["killed_pids"], [])
 
-            # Case 5: Valid state with already-exited PID -> exit 0
+            # Case 5: Valid state with already-exited PID + StartTime -> exit 0
             exited_pid = os.path.join(tmp, "exited_pid.json")
             with open(exited_pid, "w", encoding="utf-8") as f:
                 json.dump({
-                    "version": 2, "generation": 1, "instance_id": "inst-uuid-1",
+                    "version": 2, "generation": 1, "instance_id": u1,
                     "status": "running", "pid": 4001,
+                    "process_start_time": "2026-12-19T10:00:00.0000000Z",
                 }, f)
             r5, after5 = run_case(exited_pid, [{"Id": 5002, "ProcessName": "sing-box"}])
             self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
@@ -241,7 +250,7 @@ class StopTunBehavioralTests(unittest.TestCase):
             t0 = "2026-12-19T10:00:00.0000000Z"
             with open(running_pid, "w", encoding="utf-8") as f:
                 json.dump({
-                    "version": 2, "generation": 2, "instance_id": "inst-uuid-2",
+                    "version": 2, "generation": 2, "instance_id": u2,
                     "status": "running", "pid": 4002, "process_start_time": t0,
                 }, f)
             r6, after6 = run_case(
@@ -250,7 +259,7 @@ class StopTunBehavioralTests(unittest.TestCase):
                     {"Id": 4002, "ProcessName": "sing-box", "StartTime": t0},
                     {"Id": 5003, "ProcessName": "sing-box", "StartTime": t0},
                 ],
-                exp_gen=2, exp_inst="inst-uuid-2",
+                exp_gen=2, exp_inst=u2,
             )
             self.assertEqual(r6.returncode, 0, r6.stdout + r6.stderr)
             self.assertEqual(after6["killed_pids"], [4002])
@@ -260,12 +269,13 @@ class StopTunBehavioralTests(unittest.TestCase):
             reused_pid = os.path.join(tmp, "reused_pid.json")
             with open(reused_pid, "w", encoding="utf-8") as f:
                 json.dump({
-                    "version": 2, "generation": 3, "instance_id": "inst-uuid-3",
+                    "version": 2, "generation": 3, "instance_id": u3,
                     "status": "running", "pid": 4003,
+                    "process_start_time": t0,
                 }, f)
             r7, after7 = run_case(
                 reused_pid, [{"Id": 4003, "ProcessName": "notepad"}],
-                exp_gen=3, exp_inst="inst-uuid-3",
+                exp_gen=3, exp_inst=u3,
             )
             self.assertEqual(r7.returncode, 3, r7.stdout + r7.stderr)
             self.assertEqual(after7["killed_pids"], [])
@@ -274,14 +284,14 @@ class StopTunBehavioralTests(unittest.TestCase):
             same_name_reuse = os.path.join(tmp, "same_name_reuse.json")
             with open(same_name_reuse, "w", encoding="utf-8") as f:
                 json.dump({
-                    "version": 2, "generation": 6, "instance_id": "inst-uuid-6",
+                    "version": 2, "generation": 6, "instance_id": u6,
                     "status": "running", "pid": 4006,
                     "process_start_time": "2026-12-19T10:00:00.0000000Z",
                 }, f)
             r8, after8 = run_case(
                 same_name_reuse,
                 [{"Id": 4006, "ProcessName": "sing-box", "StartTime": "2026-12-19T11:30:00.0000000Z"}],
-                exp_gen=6, exp_inst="inst-uuid-6",
+                exp_gen=6, exp_inst=u6,
             )
             self.assertEqual(r8.returncode, 3, r8.stdout + r8.stderr)
             self.assertEqual(after8["killed_pids"], [])
@@ -290,9 +300,39 @@ class StopTunBehavioralTests(unittest.TestCase):
             r9, after9 = run_case(
                 running_pid,
                 [{"Id": 4002, "ProcessName": "sing-box", "StartTime": t0}],
-                exp_gen=2, exp_inst="inst-uuid-2",
+                exp_gen=2, exp_inst=u2,
                 fault_mode="get_process_error",
             )
             self.assertEqual(r9.returncode, 2, r9.stdout + r9.stderr)
             self.assertEqual(after9["killed_pids"], [])
+
+            # Case 10a: status='starting' even if pid & start_time present -> refuses Stop-Process, exit 3
+            starting_with_pid = os.path.join(tmp, "starting_with_pid.json")
+            with open(starting_with_pid, "w", encoding="utf-8") as f:
+                json.dump({
+                    "version": 2, "generation": 1, "instance_id": u1,
+                    "status": "starting", "pid": 4007, "process_start_time": t0,
+                }, f)
+            r10a, after10a = run_case(
+                starting_with_pid,
+                [{"Id": 4007, "ProcessName": "sing-box", "StartTime": t0}],
+                exp_gen=1, exp_inst=u1,
+            )
+            self.assertEqual(r10a.returncode, 3, r10a.stdout + r10a.stderr)
+            self.assertEqual(after10a["killed_pids"], [])
+
+            # Case 10b: status='running' but missing process_start_time -> refuses Stop-Process, exit 3
+            no_start_time = os.path.join(tmp, "no_start_time.json")
+            with open(no_start_time, "w", encoding="utf-8") as f:
+                json.dump({
+                    "version": 2, "generation": 2, "instance_id": u2,
+                    "status": "running", "pid": 4008,
+                }, f)
+            r10b, after10b = run_case(
+                no_start_time,
+                [{"Id": 4008, "ProcessName": "sing-box", "StartTime": t0}],
+                exp_gen=2, exp_inst=u2,
+            )
+            self.assertEqual(r10b.returncode, 3, r10b.stdout + r10b.stderr)
+            self.assertEqual(after10b["killed_pids"], [])
 

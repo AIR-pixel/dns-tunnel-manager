@@ -23,6 +23,7 @@ from contextlib import contextmanager
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -84,12 +85,15 @@ STATE_VERSION = 2
 VALID_STATE_STATUSES = ("starting", "running")
 
 if IS_WIN:
+    import msvcrt
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _k32.OpenProcess.restype = wintypes.HANDLE
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
     _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _k32.WaitForSingleObject.restype = wintypes.DWORD
+else:
+    import fcntl
 
 
 def log(msg: str) -> None:
@@ -101,9 +105,15 @@ def log(msg: str) -> None:
         pass
 
 
+MAX_INT32 = 2147483647
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
 def _parse_positive_int(val: Any) -> Optional[int]:
-    """严格正整数检查：拒绝 bool、float、str 与 <= 0。"""
-    if type(val) is int and val > 0:
+    """严格 32 位正整数检查（1..2147483647），与 PowerShell [int] 契约对齐。"""
+    if type(val) is int and 1 <= val <= MAX_INT32:
         return val
     return None
 
@@ -116,47 +126,73 @@ def _parse_nonempty_str(val: Any) -> Optional[str]:
     return None
 
 
+def _parse_uuid(val: Any) -> Optional[str]:
+    """严格校验标准 UUID 字符串格式（与 stop-tun.ps1 对齐）。"""
+    s = _parse_nonempty_str(val)
+    if s is None or not _UUID_RE.match(s):
+        return None
+    return s.lower()
+
+
 def state_lock_path(state_path: str = STATE) -> str:
     return os.path.abspath(state_path) + ".lock"
 
 
 @contextmanager
 def tun_state_lock(state_path: str = STATE, timeout: float = 10.0) -> Iterator[str]:
-    """基于 O_CREAT|O_EXCL 的跨进程互斥锁（与 stop-tun.ps1 共用 <state_path>.lock）。"""
+    """操作系统内核托管的跨进程文件句柄锁（Windows msvcrt.locking / POSIX fcntl.flock）。
+
+    与 stop-tun.ps1 的 FileMode.OpenOrCreate + FileShare.None 共用 <state_path>.lock：
+    进程异常崩溃时内核自动释放文件锁，磁盘残留文件绝不会卡死后续恢复。
+    """
     lock_path = state_lock_path(state_path)
     parent = os.path.dirname(lock_path)
     os.makedirs(parent, exist_ok=True)
     deadline = time.monotonic() + max(0.05, float(timeout))
-    fd = None
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    "Unable to acquire TUN state lock within %.1fs: %s" % (timeout, lock_path)
-                )
-            time.sleep(0.05)
+    fd: Optional[int] = None
+    locked = False
     try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+        while True:
+            try:
+                if IS_WIN:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "Unable to acquire TUN state lock within %.1fs: %s" % (timeout, lock_path)
+                    )
+                time.sleep(0.05)
+
         try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
             payload = ("pid=%d;at=%.3f\n" % (os.getpid(), time.time())).encode("utf-8")
             os.write(fd, payload)
-        finally:
-            os.close(fd)
-            fd = None
+        except OSError as e:
+            log("warning: failed to write lock metadata to {}: {}".format(lock_path, e))
+
         yield lock_path
     finally:
         if fd is not None:
+            if locked:
+                try:
+                    if IS_WIN:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError as e:
+                    log("warning: failed to unlock {}: {}".format(lock_path, e))
             try:
                 os.close(fd)
-            except OSError:
-                pass
-        try:
-            if os.path.exists(lock_path):
-                os.remove(lock_path)
-        except OSError:
-            pass
+            except OSError as e:
+                log("warning: failed to close lock fd for {}: {}".format(lock_path, e))
 
 
 def write_tun_generation(
@@ -180,9 +216,9 @@ def write_tun_generation(
     if instance_id is None:
         inst = str(uuid.uuid4())
     else:
-        inst = _parse_nonempty_str(instance_id)
+        inst = _parse_uuid(instance_id)
         if inst is None:
-            raise ValueError("instance_id must be a non-empty string")
+            raise ValueError("instance_id must be a valid UUID string")
 
     if status is None:
         st = "running" if pid is not None else "starting"
@@ -251,7 +287,7 @@ def read_tun_state(state_path: str = STATE) -> Optional[Dict[str, Any]]:
     gen = _parse_positive_int(data.get("generation"))
     if gen is None:
         return None
-    if _parse_nonempty_str(data.get("instance_id")) is None:
+    if _parse_uuid(data.get("instance_id")) is None:
         return None
     st = data.get("status")
     if st not in VALID_STATE_STATUSES:
@@ -299,8 +335,8 @@ def should_cleanup_for_generation(
     if data["generation"] != expected:
         return False
     if expected_instance_id is not None:
-        want_inst = _parse_nonempty_str(expected_instance_id)
-        if want_inst is None or data["instance_id"] != want_inst:
+        want_inst = _parse_uuid(expected_instance_id)
+        if want_inst is None or data["instance_id"].lower() != want_inst:
             return False
     return True
 
@@ -375,7 +411,7 @@ def cleanup_with_result(
         log("stop-tun.ps1 not found")
         return CleanupResult.STATE_UNAVAILABLE
     gen_int = _parse_positive_int(expected_gen)
-    inst_str = _parse_nonempty_str(expected_instance_id)
+    inst_str = _parse_uuid(expected_instance_id)
     if gen_int is None or inst_str is None:
         log("cleanup_with_result requires valid expected_gen and expected_instance_id")
         return CleanupResult.OWNERSHIP_UNKNOWN
@@ -536,7 +572,7 @@ def main() -> int:
     if _parse_positive_int(args.generation) is None:
         log("invalid or missing --generation; refusing to arm watchdog")
         return 1
-    inst_id = _parse_nonempty_str(args.instance_id)
+    inst_id = _parse_uuid(args.instance_id)
     if inst_id is None:
         log("invalid or missing --instance-id; refusing to arm watchdog")
         return 1

@@ -138,7 +138,9 @@ def pids_by_image_state(image_name, timeout=6):
         return ResourceState.UNKNOWN, []
     if res.returncode != 0:
         return ResourceState.UNKNOWN, []
-    pids = parse_tasklist_csv(res.stdout, image_name)
+    parsed_ok, pids = parse_tasklist_csv_strict(res.stdout, image_name)
+    if not parsed_ok:
+        return ResourceState.UNKNOWN, []
     state = ResourceState.PRESENT if pids else ResourceState.ABSENT
     return state, pids
 
@@ -195,6 +197,43 @@ def pids_by_image(image_name, timeout=6):
     if state != ResourceState.PRESENT:
         return []
     return pids
+
+
+def parse_tasklist_csv_strict(text, image_name=None):
+    """严格解析 tasklist /NH /FO CSV，返回 (parsed_ok, pids)。
+
+    空输出或已知的“无匹配任务”提示视为合法空结果 (True, [])；
+    出现无法解析的异常行或非法 PID 字段时返回 (False, [])，绝不折叠为 ABSENT。
+    """
+    want = image_name.lower() if image_name else None
+    pids = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if (low.startswith("info:") and "no tasks" in low) or (
+            line.startswith("信息:") and "没有运行" in line
+        ):
+            continue
+        if not (line.startswith('"') and line.endswith('"') and '","' in line):
+            return False, []
+        parts = [x.strip('"') for x in line.split('","')]
+        if len(parts) < 2:
+            return False, []
+        name = parts[0].strip().lower()
+        if not name:
+            return False, []
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            return False, []
+        if pid <= 0:
+            return False, []
+        if want and name != want:
+            continue
+        pids.append(pid)
+    return True, pids
 
 
 def parse_tasklist_csv(text, image_name=None):
