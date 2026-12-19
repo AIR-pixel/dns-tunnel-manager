@@ -1,31 +1,29 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Dual-NIC split routing for multi-homed Windows workstations.
+    Dual-NIC split routing for multi-homed Windows workstations (Experimental).
 
 .DESCRIPTION
     Typical scenario: the workstation is connected to an internal LAN through a
     secondary adapter and to an external uplink through a primary adapter.
-
-    Windows picks the default route by total metric (route metric + interface
-    metric). A wired secondary adapter usually has a low automatic metric, so it
-    can silently take over the default route and send all traffic into the LAN.
 
     This script:
       1. Gives the secondary adapter a high interface metric (and optionally the
          primary adapter a low one), so the default route stays on the primary.
       2. Pins selected IPv4 host routes (/32, e.g. specific DNS resolvers) or
          subnet routes (CIDR, e.g. internal LAN ranges) to the secondary
-         adapter's gateway.
-      3. Optionally removes the IPv6 default route (::/0) learned on the
-         secondary adapter.
+         adapter's gateway, refusing to silently overwrite pre-existing
+         conflicting routes.
+      3. Keeps dynamic IPv6 default route removal disabled in this experimental
+         release until real Windows RA/DHCP restoration semantics are verified.
 
-    Before any change, "apply" writes a snapshot (original interface metric
-    settings, routes it is about to replace, IPv6 default routes it is about to
-    remove) to dual_nic_state.json next to this script, atomically. "rollback"
-    reads that snapshot, removes the pinned routes, restores replaced routes,
-    removed IPv6 default routes and the original metric settings, then deletes
-    the snapshot.
+    Before any change, "apply" snapshots both adapters' IPv4 interface metric
+    settings and planned route additions to dual_nic_state.json next to this
+    script using a unique temp file and non-overwriting atomic move. "rollback"
+    validates the snapshot schema/version, removes pinned routes, restores any
+    recorded routes and original interface metrics, and deletes the snapshot
+    ONLY if every restoration step succeeds. If any step fails, the snapshot is
+    preserved and the script exits with code 2.
 
 .PARAMETER Action
     status    Show adapters, interface metrics, default routes and pinned routes (read-only).
@@ -82,6 +80,26 @@ function Test-IsAdmin {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Assert-NetCmdletsAvailable {
+    $required = @(
+        'Get-NetAdapter',
+        'Get-NetIPInterface',
+        'Get-NetRoute',
+        'New-NetRoute',
+        'Remove-NetRoute',
+        'Set-NetIPInterface'
+    )
+    $missing = @()
+    foreach ($name in $required) {
+        if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) {
+            $missing += $name
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw "Required Windows networking cmdlets are unavailable: $($missing -join ', ')"
+    }
+}
+
 # ---------------------------------------------------------------- helpers
 
 function ConvertTo-NormalizedPrefix([string]$prefix) {
@@ -118,23 +136,37 @@ function Read-Config {
     if (-not $cfg.primary_adapter)   { throw "Config: 'primary_adapter' is required" }
     if (-not $cfg.secondary_adapter) { throw "Config: 'secondary_adapter' is required" }
     if ($cfg.primary_adapter -eq $cfg.secondary_adapter) {
-        throw "Config: primary_adapter and secondary_adapter must be different"
+        throw 'Config: primary_adapter and secondary_adapter must be different'
     }
     foreach ($k in @('primary_metric', 'secondary_metric', 'route_metric')) {
         $v = $cfg.$k
         if ($null -ne $v -and "$v" -ne '') {
+            if ($v -is [bool]) {
+                throw "Config: '$k' must be an integer between 1 and 9999 (got boolean)"
+            }
             $n = 0
             if (-not [int]::TryParse("$v", [ref]$n) -or $n -lt 1 -or $n -gt 9999) {
                 throw "Config: '$k' must be an integer between 1 and 9999"
             }
         }
     }
-    if ($null -eq $cfg.secondary_metric -or "$cfg.secondary_metric" -eq '') {
+    if ($null -eq $cfg.secondary_metric -or "$($cfg.secondary_metric)" -eq '') {
         $cfg | Add-Member -NotePropertyName secondary_metric -NotePropertyValue 9000 -Force
     }
-    if ($null -eq $cfg.route_metric -or "$cfg.route_metric" -eq '') {
+    if ($null -eq $cfg.route_metric -or "$($cfg.route_metric)" -eq '') {
         $cfg | Add-Member -NotePropertyName route_metric -NotePropertyValue 1 -Force
     }
+
+    $v6Val = $null
+    if ($cfg.PSObject.Properties.Name -contains 'remove_secondary_ipv6_default_route') {
+        $v6Val = $cfg.remove_secondary_ipv6_default_route
+    }
+    if ($null -eq $v6Val) {
+        $cfg | Add-Member -NotePropertyName remove_secondary_ipv6_default_route -NotePropertyValue $false -Force
+    } elseif (-not ($v6Val -is [bool])) {
+        throw "Config: 'remove_secondary_ipv6_default_route' must be a JSON boolean (true/false), not '$v6Val'"
+    }
+
     if ($cfg.secondary_gateway) {
         $gw = $null
         if (-not [System.Net.IPAddress]::TryParse("$($cfg.secondary_gateway)", [ref]$gw) -or
@@ -172,17 +204,43 @@ function Get-RoutesForPrefix([string]$prefix) {
 }
 
 function Write-JsonAtomic([string]$path, $obj) {
-    $tmp = "$path.tmp"
+    $tmp = '{0}.{1}.tmp' -f $path, [Guid]::NewGuid().ToString('N')
     $json = $obj | ConvertTo-Json -Depth 6
-    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    try {
+        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        # System.IO.File.Move fails if destination already exists, preventing silent overwrite.
+        [System.IO.File]::Move($tmp, $path)
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Assert-ValidState($state) {
+    if ($null -eq $state) {
+        throw "State snapshot is empty or invalid JSON: $StatePath"
+    }
+    $props = @($state.PSObject.Properties.Name)
+    if (-not ($props -contains 'version') -or $state.version -ne 1) {
+        throw "Unsupported or missing snapshot version in $StatePath (expected version=1)"
+    }
+    $requiredProps = @('interfaces', 'pinned_routes', 'replaced_routes', 'removed_ipv6_defaults')
+    foreach ($req in $requiredProps) {
+        if (-not ($props -contains $req)) {
+            throw "State snapshot $StatePath is missing required field '$req'"
+        }
+    }
 }
 
 function Get-MetricSnapshot([string]$alias) {
     $i = Get-IPInterfaceSafe $alias
     if (-not $i) { return $null }
+    $ad = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue | Select-Object -First 1
     return [ordered]@{
         alias            = $alias
+        interface_guid   = if ($ad -and $ad.PSObject.Properties.Name -contains 'InterfaceGuid') { "$($ad.InterfaceGuid)" } else { $null }
+        address_family   = 'IPv4'
         interface_metric = [int]$i.InterfaceMetric
         automatic_metric = "$($i.AutomaticMetric)"
     }
@@ -274,6 +332,11 @@ function Invoke-Apply($cfg) {
         Write-Info 'Run -Action rollback first, so the original settings are not overwritten by an already-applied state.'
         exit 1
     }
+
+    if ($cfg.remove_secondary_ipv6_default_route -eq $true) {
+        throw "Config: 'remove_secondary_ipv6_default_route' is disabled in this experimental release because dynamic IPv6 Router Advertisement (RA) route restoration semantics are not yet verified on real Windows hosts."
+    }
+
     foreach ($alias in @($cfg.primary_adapter, $cfg.secondary_adapter)) {
         if (-not (Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue)) {
             throw "Adapter '$alias' not found. Check primary_adapter / secondary_adapter (Get-NetAdapter lists names)."
@@ -286,12 +349,19 @@ function Invoke-Apply($cfg) {
         throw "No gateway found on secondary adapter '$($cfg.secondary_adapter)'. Connect it first or set 'secondary_gateway' in the config."
     }
 
-    # ---- snapshot (before any change) ----
+    # ---- snapshot (must capture BOTH adapters completely before any change) ----
     $ifaces = @()
     foreach ($alias in @($cfg.primary_adapter, $cfg.secondary_adapter)) {
         $s = Get-MetricSnapshot $alias
-        if ($s) { $ifaces += $s }
+        if (-not $s) {
+            throw "Cannot snapshot IPv4 settings for adapter '$alias'; aborting before making any system changes."
+        }
+        $ifaces += $s
     }
+    if ($ifaces.Count -ne 2) {
+        throw "Incomplete adapter snapshot (expected 2 adapters, got $($ifaces.Count)); aborting."
+    }
+
     $state = [ordered]@{
         version               = 1
         created_at            = (Get-Date).ToString('o')
@@ -304,6 +374,7 @@ function Invoke-Apply($cfg) {
     }
 
     $desired = @()
+    $conflicts = @()
     foreach ($p in $pins) {
         $existing = Get-RoutesForPrefix $p
         $already = $false
@@ -311,13 +382,7 @@ function Invoke-Apply($cfg) {
             if ($e.InterfaceAlias -eq $cfg.secondary_adapter -and $e.NextHop -eq $gw) {
                 $already = $true
             } else {
-                $state.replaced_routes += [ordered]@{
-                    destination_prefix = $p
-                    interface_alias    = $e.InterfaceAlias
-                    interface_index    = [int]$e.InterfaceIndex
-                    next_hop           = $e.NextHop
-                    route_metric       = [int]$e.RouteMetric
-                }
+                $conflicts += "$p (existing via '$($e.InterfaceAlias)' next-hop $($e.NextHop))"
             }
         }
         if (-not $already) {
@@ -327,22 +392,14 @@ function Invoke-Apply($cfg) {
                 interface_alias    = $cfg.secondary_adapter
                 next_hop           = $gw
                 route_metric       = [int]$cfg.route_metric
+                policy_store       = 'PersistentStore'
+                address_family     = 'IPv4'
             }
         }
     }
 
-    $removeV6 = [bool]$cfg.remove_secondary_ipv6_default_route
-    $v6 = @()
-    if ($removeV6) {
-        $v6 = @(Get-NetRoute -DestinationPrefix '::/0' -InterfaceAlias $cfg.secondary_adapter -ErrorAction SilentlyContinue)
-        foreach ($r in $v6) {
-            $state.removed_ipv6_defaults += [ordered]@{
-                interface_alias = $r.InterfaceAlias
-                interface_index = [int]$r.InterfaceIndex
-                next_hop        = $r.NextHop
-                route_metric    = [int]$r.RouteMetric
-            }
-        }
+    if ($conflicts.Count -gt 0) {
+        throw ("Refusing to overwrite pre-existing conflicting routes: {0}. Remove or adjust them manually before running apply." -f ($conflicts -join '; '))
     }
 
     if ($DryRun) {
@@ -354,7 +411,7 @@ function Invoke-Apply($cfg) {
 
     # ---- 1. interface metrics ----
     Write-Host ''
-    Write-Host '  [1/4] Interface metrics' -ForegroundColor White
+    Write-Host '  [1/3] Interface metrics' -ForegroundColor White
     $metricPlan = @(
         @{ Alias = $cfg.secondary_adapter; Metric = $cfg.secondary_metric },
         @{ Alias = $cfg.primary_adapter;   Metric = $cfg.primary_metric }
@@ -374,53 +431,21 @@ function Invoke-Apply($cfg) {
 
     # ---- 2. pinned routes ----
     Write-Host ''
-    Write-Host '  [2/4] Pinned routes via secondary gateway' -ForegroundColor White
-    foreach ($rp in @($state.replaced_routes)) {
-        if ($DryRun) {
-            Write-Plan "remove existing $($rp.destination_prefix) via $($rp.interface_alias) (gateway $($rp.next_hop)); restored on rollback"
-        } else {
-            Remove-NetRoute -DestinationPrefix $rp.destination_prefix -InterfaceIndex $rp.interface_index `
-                -NextHop $rp.next_hop -Confirm:$false -ErrorAction SilentlyContinue
-            Write-Info "removed existing $($rp.destination_prefix) via $($rp.interface_alias) (saved for rollback)"
-        }
-    }
+    Write-Host '  [2/3] Pinned routes via secondary gateway' -ForegroundColor White
     foreach ($d in $desired) {
         if ($DryRun) {
             Write-Plan "New-NetRoute $($d.Prefix) -InterfaceAlias '$($cfg.secondary_adapter)' -NextHop $($d.Gateway) -RouteMetric $($cfg.route_metric)"
         } else {
-            New-NetRoute -DestinationPrefix $d.Prefix -InterfaceAlias $cfg.secondary_adapter `
-                -NextHop $d.Gateway -RouteMetric ([int]$cfg.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+            New-NetRoute -DestinationPrefix $d.Prefix -InterfaceAlias $cfg.secondary_adapter -NextHop $d.Gateway -RouteMetric ([int]$cfg.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
             Write-Ok "$($d.Prefix) -> $($cfg.secondary_adapter) (gateway $($d.Gateway))"
         }
     }
     if ($pins.Count -eq 0) { Write-Info 'no pinned_prefixes configured' }
     elseif ($desired.Count -eq 0) { Write-Ok 'all pinned routes already point to the secondary gateway' }
 
-    # ---- 3. IPv6 default route on secondary ----
+    # ---- 3. verify ----
     Write-Host ''
-    Write-Host '  [3/4] IPv6 default route on secondary' -ForegroundColor White
-    if (-not $removeV6) {
-        Write-Info 'remove_secondary_ipv6_default_route is off, skipped'
-    } elseif ($v6.Count -eq 0) {
-        Write-Ok 'no IPv6 default route on secondary'
-    } else {
-        foreach ($r in $v6) {
-            if ($DryRun) {
-                Write-Plan "Remove-NetRoute ::/0 on '$($r.InterfaceAlias)' (gateway $($r.NextHop))"
-            } else {
-                Remove-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $r.InterfaceIndex `
-                    -NextHop $r.NextHop -Confirm:$false -ErrorAction SilentlyContinue
-                Write-Ok "removed ::/0 on $($r.InterfaceAlias)"
-            }
-        }
-        if (-not $DryRun) {
-            Write-Info 'Note: the router may re-advertise ::/0 later (Router Advertisement).'
-        }
-    }
-
-    # ---- 4. verify ----
-    Write-Host ''
-    Write-Host '  [4/4] Verify' -ForegroundColor White
+    Write-Host '  [3/3] Verify' -ForegroundColor White
     if ($DryRun) {
         Write-Info 'dry run: nothing was changed'
     } else {
@@ -439,6 +464,9 @@ function Invoke-Rollback {
         return
     }
     $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-ValidState $state
+
+    $failures = New-Object 'System.Collections.Generic.List[string]'
 
     # ---- 1. remove pinned routes added by apply ----
     Write-Host ''
@@ -456,9 +484,14 @@ function Invoke-Rollback {
             if ($DryRun) {
                 Write-Plan "Remove-NetRoute $($p.destination_prefix) on '$($r.InterfaceAlias)' (gateway $($r.NextHop))"
             } else {
-                Remove-NetRoute -DestinationPrefix $p.destination_prefix -InterfaceIndex $r.InterfaceIndex `
-                    -NextHop $r.NextHop -Confirm:$false -ErrorAction SilentlyContinue
-                Write-Ok "removed $($p.destination_prefix) on $($r.InterfaceAlias)"
+                try {
+                    Remove-NetRoute -DestinationPrefix $p.destination_prefix -InterfaceIndex $r.InterfaceIndex -NextHop $r.NextHop -Confirm:$false -ErrorAction Stop
+                    Write-Ok "removed $($p.destination_prefix) on $($r.InterfaceAlias)"
+                } catch {
+                    $msg = "could not remove pinned route $($p.destination_prefix) on $($r.InterfaceAlias): $($_.Exception.Message)"
+                    Write-Err2 $msg
+                    $failures.Add($msg)
+                }
             }
         }
     }
@@ -476,11 +509,12 @@ function Invoke-Rollback {
             Write-Plan "New-NetRoute $($rp.destination_prefix) -InterfaceAlias '$($rp.interface_alias)' -NextHop $($rp.next_hop) -RouteMetric $($rp.route_metric)"
         } else {
             try {
-                New-NetRoute -DestinationPrefix $rp.destination_prefix -InterfaceAlias $rp.interface_alias `
-                    -NextHop $rp.next_hop -RouteMetric ([int]$rp.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+                New-NetRoute -DestinationPrefix $rp.destination_prefix -InterfaceAlias $rp.interface_alias -NextHop $rp.next_hop -RouteMetric ([int]$rp.route_metric) -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
                 Write-Ok "restored $($rp.destination_prefix) via $($rp.interface_alias)"
             } catch {
-                Write-Warn2 "could not restore $($rp.destination_prefix) via $($rp.interface_alias): $_"
+                $msg = "could not restore route $($rp.destination_prefix) via $($rp.interface_alias): $($_.Exception.Message)"
+                Write-Err2 $msg
+                $failures.Add($msg)
             }
         }
     }
@@ -498,16 +532,17 @@ function Invoke-Rollback {
             Write-Plan "New-NetRoute ::/0 -InterfaceAlias '$($r.interface_alias)' -NextHop $($r.next_hop)"
         } else {
             try {
-                New-NetRoute -DestinationPrefix '::/0' -InterfaceAlias $r.interface_alias `
-                    -NextHop $r.next_hop -RouteMetric ([int]$r.route_metric) -ErrorAction Stop | Out-Null
+                New-NetRoute -DestinationPrefix '::/0' -InterfaceAlias $r.interface_alias -NextHop $r.next_hop -RouteMetric ([int]$r.route_metric) -ErrorAction Stop | Out-Null
                 Write-Ok "restored ::/0 on $($r.interface_alias)"
             } catch {
-                Write-Warn2 "could not restore ::/0 on $($r.interface_alias) (the router usually re-advertises it): $_"
+                $msg = "could not restore ::/0 on $($r.interface_alias): $($_.Exception.Message)"
+                Write-Err2 $msg
+                $failures.Add($msg)
             }
         }
     }
 
-    # ---- 4. restore interface metrics, drop snapshot ----
+    # ---- 4. restore interface metrics, drop snapshot ONLY if all steps succeeded ----
     Write-Host ''
     Write-Host '  [4/4] Restore interface metrics' -ForegroundColor White
     foreach ($snap in @($state.interfaces | Where-Object { $_ })) {
@@ -518,23 +553,37 @@ function Invoke-Rollback {
                 Write-Plan "Set-NetIPInterface '$($snap.alias)' -InterfaceMetric $($snap.interface_metric)"
             }
         } else {
-            try { Restore-Metric $snap } catch { Write-Warn2 "could not restore metric on $($snap.alias): $_" }
+            try {
+                Restore-Metric $snap
+            } catch {
+                $msg = "could not restore metric on $($snap.alias): $($_.Exception.Message)"
+                Write-Err2 $msg
+                $failures.Add($msg)
+            }
         }
     }
 
     Write-Host ''
     if ($DryRun) {
         Write-Info "dry run: nothing was changed; snapshot $StatePath kept"
-    } else {
-        Remove-Item -LiteralPath $StatePath -Force
-        Write-Ok "snapshot removed: $StatePath"
-        Write-Ok 'rollback complete'
+        return
     }
+    if ($failures.Count -gt 0) {
+        Write-Err2 ("Rollback completed with {0} failure(s); snapshot PRESERVED at: {1}" -f $failures.Count, $StatePath)
+        foreach ($f in $failures) {
+            Write-Err2 "  - $f"
+        }
+        exit 2
+    }
+    Remove-Item -LiteralPath $StatePath -Force -ErrorAction Stop
+    Write-Ok "snapshot removed: $StatePath"
+    Write-Ok 'rollback complete'
 }
 
 # ---------------------------------------------------------------- main
 
 try {
+    Assert-NetCmdletsAvailable
     if ($Action -in @('apply', 'rollback') -and -not $DryRun -and -not (Test-IsAdmin)) {
         Write-Err2 'Administrator rights are required for apply / rollback (use -DryRun to preview without them).'
         exit 1
