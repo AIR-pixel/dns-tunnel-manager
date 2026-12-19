@@ -59,6 +59,24 @@ def checked_int(value, name, low, high):
     return n
 
 
+def validate_local_ports(base, count, agg_port, http_port):
+    """交叉校验本地端口段与聚合/HTTP 端口，防止越界或端口冲突。"""
+    base = checked_int(base, "client_base", 1, 65535)
+    count = checked_int(count, "default_routes", 1, MAX_THREADS)
+    agg_port = checked_int(agg_port, "agg_port", 1, 65535)
+    http_port = checked_int(http_port, "http_port", 1, 65535)
+    end = base + count - 1
+    if end > 65535:
+        raise ValueError("client_base(%d) + routes(%d) - 1 超出 65535" % (base, count))
+    if agg_port == http_port:
+        raise ValueError("agg_port(%d) 不能与 http_port(%d) 相同" % (agg_port, http_port))
+    if base <= agg_port <= end:
+        raise ValueError("agg_port(%d) 与客户端端口段 %d-%d 冲突" % (agg_port, base, end))
+    if base <= http_port <= end:
+        raise ValueError("http_port(%d) 与客户端端口段 %d-%d 冲突" % (http_port, base, end))
+    return base, end
+
+
 def config_candidates():
     env = os.environ.get(CONFIG_ENV)
     if env:
@@ -110,13 +128,17 @@ def merge_config_with_warnings(user):
             v = v.strip()
         out[k] = v
 
-    if out["client_base"] + out["default_routes"] - 1 > 65535:
-        warnings.append(
-            "配置项已忽略: client_base(%d) + default_routes(%d) - 1 超出 65535，已回退默认值"
-            % (out["client_base"], out["default_routes"])
+    try:
+        validate_local_ports(
+            out["client_base"], out["default_routes"],
+            out["agg_port"], out["http_port"],
         )
+    except ValueError as e:
+        warnings.append("配置项已忽略: %s，端口组已回退默认值" % e)
         out["client_base"] = DEFAULTS["client_base"]
         out["default_routes"] = DEFAULTS["default_routes"]
+        out["agg_port"] = DEFAULTS["agg_port"]
+        out["http_port"] = DEFAULTS["http_port"]
 
     return out, warnings
 

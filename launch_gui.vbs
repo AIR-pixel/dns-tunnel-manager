@@ -1,39 +1,24 @@
-' ============================================================
-'  DNS Tunnel Manager launcher (Windows, no console window)
+' DNS Tunnel Manager GUI launcher (no console window, non-elevated by default).
 '
-'  Portable: every path is relative to this file. Python is found in
-'    1. .venv\Scripts\pythonw.exe next to this file
-'    2. pythonw.exe / pyw.exe on PATH
-'
-'  By default the GUI starts as administrator (UAC prompt) so TUN mode
-'  can be stopped without a second prompt. Pass /normal to start
-'  without elevation (tunnel only; TUN will ask for UAC when enabled).
-'
-'  NOTE: keep this file pure ASCII. VBScript reads .vbs as ANSI.
-' ============================================================
+' Double-click to start the GUI with standard user privileges.
+' To use experimental TUN mode, launch from an Administrator shell or right-click
+' a terminal -> "Run as administrator" and run: pythonw.exe src\tunnel_gui.py
+
 Option Explicit
 
-Dim fso, sh, here, gui, src, pyw, i, cand, elevate, a
-Dim q, ps1, f, psCmd
-
+Dim fso, sh, here, src, gui, pyw, cand, i, q
 Set fso = CreateObject("Scripting.FileSystemObject")
-Set sh = CreateObject("WScript.Shell")
+Set sh  = CreateObject("WScript.Shell")
 
 here = fso.GetParentFolderName(WScript.ScriptFullName)
-src = here & "\src"
-gui = src & "\tunnel_gui.py"
+src  = here & "\src"
+gui  = src & "\tunnel_gui.py"
 
 If Not fso.FileExists(gui) Then
     MsgBox "tunnel_gui.py not found:" & vbCrLf & gui, 16, "DNS Tunnel Manager"
     WScript.Quit 1
 End If
 
-elevate = True
-For Each a In WScript.Arguments
-    If LCase(a) = "/normal" Then elevate = False
-Next
-
-' ---- locate pythonw.exe ----
 pyw = ""
 If fso.FileExists(here & "\.venv\Scripts\pythonw.exe") Then
     pyw = here & "\.venv\Scripts\pythonw.exe"
@@ -55,30 +40,8 @@ If pyw = "" Then
 End If
 
 q = Chr(34)
-If Not elevate Then
-    sh.CurrentDirectory = src
-    sh.Run q & pyw & q & " " & q & gui & q, 0, False
-    WScript.Quit 0
-End If
-
-' ---- launch elevated ----
-' A throwaway .ps1 in %TEMP% lets PowerShell's Start-Process -Verb RunAs
-' raise the UAC prompt without relying on ShellExecute.
-On Error Resume Next
-ps1 = sh.ExpandEnvironmentStrings("%TEMP%") & "\dns_tunnel_manager_launch.ps1"
-Set f = fso.CreateTextFile(ps1, True, True)
-f.WriteLine "$py  = '" & Replace(pyw, "'", "''") & "'"
-f.WriteLine "$gui = '" & Replace(gui, "'", "''") & "'"
-f.WriteLine "$wd  = '" & Replace(src, "'", "''") & "'"
-f.WriteLine "Start-Process -FilePath $py -ArgumentList ('""' + $gui + '""') -WorkingDirectory $wd -Verb RunAs -WindowStyle Hidden"
-f.Close
-psCmd = "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " & q & ps1 & q
-sh.Run psCmd, 0, False
-If Err.Number <> 0 Then
-    MsgBox "Failed to start:" & vbCrLf & Err.Description, 48, "DNS Tunnel Manager"
-    WScript.Quit 1
-End If
-On Error GoTo 0
+sh.CurrentDirectory = src
+sh.Run q & pyw & q & " " & q & gui & q, 0, False
 WScript.Quit 0
 
 Function OnPath(name)
