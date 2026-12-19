@@ -18,18 +18,28 @@
          release until real Windows RA/DHCP restoration semantics are verified.
 
     Safety guarantees:
-      - Acquires an exclusive cross-process lockfile (.dual_nic_router.lock) for
-        apply and rollback.
-      - Before any change, "apply" snapshots both adapters' IPv4 settings and
-        distinct InterfaceGuids to dual_nic_state.json (schema version 2, with
-        before / planned / applied fields) using a non-overwriting atomic move.
-      - "rollback" validates schema version 2, resolves adapters strictly by
-        InterfaceGuid, skips interfaces never modified by apply, refuses to
-        blindly overwrite externally modified metrics, distinguishes ABSENT from
-        UNKNOWN query failures, runs an independent post-rollback verification
-        pass (Test-RestoredState), and deletes dual_nic_state.json ONLY when all
-        steps succeed AND post-rollback verification passes. Otherwise it
-        preserves dual_nic_state.json and exits with code 2.
+      - Acquires an OS-held exclusive file-handle lock (.dual_nic_router.lock,
+        FileShare.None) for apply and rollback; the kernel releases the lock
+        immediately if a process crashes, so leftover files never wedge recovery.
+      - Before any change (and during -DryRun), "apply" snapshots both adapters'
+        IPv4 settings and distinct InterfaceGuids to dual_nic_state.json (schema
+        version 3 with pre-write applying transaction states), runs a full
+        in-memory JSON round-trip Assert-ValidState check before touching the OS,
+        and writes the initial snapshot using a non-overwriting atomic move.
+      - "rollback" validates schema version 3 (refusing automatic rollback on
+        legacy version 2 snapshots while preserving them for manual inspection),
+        resolves adapters strictly by InterfaceGuid with zero alias fallback,
+        never skips applying/unknown entries, refuses to blindly overwrite
+        externally modified metrics (checking both AutomaticMetric and value),
+        distinguishes ABSENT from UNKNOWN query failures, runs an independent
+        post-rollback verification pass (Test-RestoredState), and deletes
+        dual_nic_state.json ONLY when all steps succeed AND verification passes.
+
+    Exit codes:
+      0 - Completed cleanly (or nothing to roll back when no snapshot exists).
+      1 - Config, environment, privilege, lock contention, schema, or runtime error.
+      2 - Partial rollback failure, pending applying/unknown item, or post-rollback
+          verification failure (snapshot PRESERVED; system may still be modified).
 
 .PARAMETER Action
     status    Show adapters, interface metrics, default routes and pinned routes (read-only).
@@ -110,30 +120,56 @@ function Assert-NetCmdletsAvailable {
 # ---------------------------------------------------------------- locking
 
 function Enter-OperationLock {
+    $fs = $null
     try {
         $fs = [System.IO.File]::Open(
             $LockPath,
-            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileMode]::OpenOrCreate,
             [System.IO.FileAccess]::ReadWrite,
             [System.IO.FileShare]::None
         )
+        $fs.SetLength(0)
         $bytes = [System.Text.Encoding]::UTF8.GetBytes("pid=$PID;action=$Action;at=$((Get-Date).ToString('o'))")
         $fs.Write($bytes, 0, $bytes.Length)
         $fs.Flush()
         return $fs
     } catch {
-        throw "Another dual_nic_router operation holds lock '$LockPath' (or lockfile cannot be created): $($_.Exception.Message)"
+        if ($null -ne $fs) {
+            try { $fs.Dispose() } catch { }
+        }
+        throw "Another dual_nic_router operation holds lock '$LockPath' (or lockfile cannot be opened): $($_.Exception.Message)"
     }
 }
 
 function Exit-OperationLock($handle) {
     if ($null -ne $handle) {
-        try { $handle.Dispose() } catch { }
         try {
-            if (Test-Path -LiteralPath $LockPath) {
-                Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
-            }
-        } catch { }
+            $handle.Dispose()
+        } catch {
+            Write-Warn2 "Failed to release operation lock '$LockPath': $($_.Exception.Message)"
+        }
+    }
+}
+
+function Test-OperationLockHeld {
+    if (-not (Test-Path -LiteralPath $LockPath)) {
+        return $false
+    }
+    $probe = $null
+    try {
+        $probe = [System.IO.File]::Open(
+            $LockPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+        return $false
+    } catch {
+        return $true
+    } finally {
+        if ($null -ne $probe) {
+            try { $probe.Dispose() } catch { }
+        }
     }
 }
 
@@ -365,7 +401,7 @@ function Resolve-SecondaryGateway($cfg) {
     return Get-DefaultGateway $cfg.secondary_adapter
 }
 
-# ---------------------------------------------------------------- snapshot I/O & schema v2
+# ---------------------------------------------------------------- snapshot I/O & schema v3
 
 function Write-JsonAtomicCreate([string]$path, $obj) {
     $tmp = '{0}.{1}.tmp' -f $path, [Guid]::NewGuid().ToString('N')
@@ -399,31 +435,53 @@ function Assert-ValidState($state) {
         throw "State snapshot is empty or invalid JSON object: $StatePath"
     }
     $props = @($state.PSObject.Properties.Name)
-    if (-not ($props -contains 'version') -or -not (Test-StrictInt $state.version 2 2)) {
-        throw "Unsupported or missing snapshot version in $StatePath (expected integer version=2)"
+    if (-not ($props -contains 'version')) {
+        throw "Missing snapshot version in $StatePath (expected integer version=3)"
+    }
+    if (Test-StrictInt $state.version 2 2) {
+        throw "Legacy schema version=2 snapshot detected in $StatePath (created without pre-write applying transaction guarantees). Automatic rollback is refused; snapshot preserved for manual inspection."
+    }
+    if (-not (Test-StrictInt $state.version 3 3)) {
+        throw "Unsupported snapshot version '$($state.version)' in $StatePath (expected integer version=3)"
     }
     $requiredProps = @('interfaces', 'pinned_routes', 'replaced_routes', 'removed_ipv6_defaults')
     foreach ($req in $requiredProps) {
         if (-not ($props -contains $req)) {
             throw "State snapshot $StatePath is missing required field '$req'"
         }
+        if ($null -eq $state.$req -or -not ($state.$req -is [System.Array])) {
+            throw "State snapshot $StatePath field '$req' must be a JSON array"
+        }
     }
-    if (@($state.replaced_routes | Where-Object { $null -ne $_ }).Count -gt 0) {
+    if ($state.replaced_routes.Count -gt 0) {
         throw "State snapshot $StatePath contains unsupported 'replaced_routes' entries in this experimental release"
     }
-    if (@($state.removed_ipv6_defaults | Where-Object { $null -ne $_ }).Count -gt 0) {
+    if ($state.removed_ipv6_defaults.Count -gt 0) {
         throw "State snapshot $StatePath contains unsupported 'removed_ipv6_defaults' entries in this experimental release"
     }
 
-    $ifaces = @($state.interfaces | Where-Object { $null -ne $_ })
-    if ($ifaces.Count -ne 2) {
-        throw "State snapshot $StatePath must contain exactly 2 interface entries (got $($ifaces.Count))"
+    if ($state.interfaces.Count -ne 2) {
+        throw "State snapshot $StatePath must contain exactly 2 interface entries (got $($state.interfaces.Count))"
     }
     $validIfaceStatuses = @('unchanged', 'planned', 'applying', 'applied', 'unknown')
     $validRouteStatuses = @('planned', 'applying', 'applied', 'unknown')
     $seenGuids = @{}
+    $roleCounts = @{ primary = 0; secondary = 0 }
     $secondaryGuidNorm = $null
-    foreach ($iface in $ifaces) {
+    foreach ($iface in $state.interfaces) {
+        if ($null -eq $iface -or -not ($iface -is [PSCustomObject])) {
+            throw "State snapshot $StatePath contains a null or non-object interface entry"
+        }
+        $role = "$($iface.role)"
+        if (-not $roleCounts.ContainsKey($role)) {
+            throw "State snapshot $StatePath has invalid interface role '$role' for '$($iface.alias)'"
+        }
+        $roleCounts[$role] += 1
+
+        $af = if ($iface.PSObject.Properties.Name -contains 'address_family') { "$($iface.address_family)" } else { '' }
+        if ($af -ne 'IPv4') {
+            throw "State snapshot $StatePath has unsupported address_family '$af' for interface '$($iface.alias)' (expected 'IPv4')"
+        }
         if (-not (Test-ValidGuid $iface.interface_guid)) {
             throw "State snapshot $StatePath has missing or invalid interface_guid for '$($iface.alias)'"
         }
@@ -432,11 +490,11 @@ function Assert-ValidState($state) {
             throw "State snapshot $StatePath has duplicate normalized interface_guid '$($iface.interface_guid)'"
         }
         $seenGuids[$gKey] = $true
-        if ("$($iface.role)" -eq 'secondary') {
+        if ($role -eq 'secondary') {
             $secondaryGuidNorm = $gKey
         }
 
-        if ($null -eq $iface.before) {
+        if ($null -eq $iface.before -or -not ($iface.before -is [PSCustomObject])) {
             throw "State snapshot $StatePath is missing 'before' object for '$($iface.alias)'"
         }
         $am = "$($iface.before.automatic_metric)"
@@ -460,12 +518,29 @@ function Assert-ValidState($state) {
             throw "State snapshot $StatePath has invalid applied_metric for modified interface '$($iface.alias)'"
         }
     }
-    if (-not $secondaryGuidNorm) {
-        throw "State snapshot $StatePath is missing a secondary interface entry"
+    if ($roleCounts['primary'] -ne 1 -or $roleCounts['secondary'] -ne 1) {
+        throw "State snapshot $StatePath must contain exactly 1 primary and 1 secondary interface entry (got primary=$($roleCounts['primary']), secondary=$($roleCounts['secondary']))"
     }
 
-    foreach ($p in @($state.pinned_routes | Where-Object { $null -ne $_ })) {
-        [void](ConvertTo-NormalizedPrefix "$($p.destination_prefix)")
+    $seenPrefixes = @{}
+    foreach ($p in $state.pinned_routes) {
+        if ($null -eq $p -or -not ($p -is [PSCustomObject])) {
+            throw "State snapshot $StatePath contains a null or non-object pinned_routes entry"
+        }
+        $normPrefix = ConvertTo-NormalizedPrefix "$($p.destination_prefix)"
+        if ($seenPrefixes.ContainsKey($normPrefix)) {
+            throw "State snapshot $StatePath contains duplicate pinned_routes destination_prefix '$normPrefix'"
+        }
+        $seenPrefixes[$normPrefix] = $true
+
+        $pAf = if ($p.PSObject.Properties.Name -contains 'address_family') { "$($p.address_family)" } else { '' }
+        if ($pAf -ne 'IPv4') {
+            throw "State snapshot $StatePath has unsupported address_family '$pAf' on pinned route '$($p.destination_prefix)'"
+        }
+        $pStore = if ($p.PSObject.Properties.Name -contains 'policy_store') { "$($p.policy_store)" } else { '' }
+        if ($pStore -notin @('ActiveStore', 'PersistentStore')) {
+            throw "State snapshot $StatePath has unsupported policy_store '$pStore' on pinned route '$($p.destination_prefix)'"
+        }
         if (-not (Test-ValidGuid $p.interface_guid)) {
             throw "State snapshot $StatePath has invalid interface_guid on pinned route '$($p.destination_prefix)'"
         }
@@ -511,15 +586,19 @@ function Get-MetricSnapshot([string]$role, [string]$alias, $plannedMetric) {
     if ($ipQ.state -eq 'UNKNOWN') {
         throw "Failed to query IPv4 interface for '$alias': $($ipQ.error)"
     }
-    if ($ipQ.state -ne 'PRESENT' -or $ipQ.items.Count -lt 1) {
-        throw "IPv4 interface settings for adapter '$alias' not found."
+    if ($ipQ.state -ne 'PRESENT' -or $ipQ.items.Count -ne 1) {
+        throw "IPv4 interface settings for adapter '$alias' not found or ambiguous (count=$($ipQ.items.Count))."
     }
     $i = $ipQ.items[0]
     $am = "$($i.AutomaticMetric)"
     if ($am -notin @('Enabled', 'Disabled')) {
         throw "Adapter '$alias' reported unexpected AutomaticMetric value '$am'."
     }
-    $curMetric = [int]$i.InterfaceMetric
+    $rawMetric = if ($i.PSObject.Properties.Name -contains 'InterfaceMetric') { $i.InterfaceMetric } else { $null }
+    if (-not (Test-StrictInt $rawMetric 1 99999)) {
+        throw "Adapter '$alias' reported invalid or missing InterfaceMetric '$rawMetric' (expected integer 1..99999); refusing to snapshot."
+    }
+    $curMetric = [int]$rawMetric
     $planVal = if ($null -ne $plannedMetric -and "$plannedMetric" -ne '') { [int]$plannedMetric } else { $null }
 
     return [ordered]@{
@@ -546,6 +625,20 @@ function Test-InterfaceMatchesBefore($ipObj, $before) {
         return ($curAuto -eq 'Enabled')
     }
     return ($curAuto -eq 'Disabled' -and ([int]$ipObj.InterfaceMetric -eq [int]$before.interface_metric))
+}
+
+function Test-RouteMatchesEntry($routeObj, [int]$ifIndex, [string]$nextHop, $routeMetric = $null, [string]$destPrefix = '') {
+    if ($null -eq $routeObj) { return $false }
+    if (-not ($routeObj.PSObject.Properties.Name -contains 'InterfaceIndex')) { return $false }
+    if ([int]$routeObj.InterfaceIndex -ne $ifIndex) { return $false }
+    if ($destPrefix -and ($routeObj.PSObject.Properties.Name -contains 'DestinationPrefix')) {
+        if ("$($routeObj.DestinationPrefix)" -ne $destPrefix) { return $false }
+    }
+    if ("$($routeObj.NextHop)" -ne $nextHop) { return $false }
+    if ($null -ne $routeMetric -and ($routeObj.PSObject.Properties.Name -contains 'RouteMetric')) {
+        if ([int]$routeObj.RouteMetric -ne [int]$routeMetric) { return $false }
+    }
+    return $true
 }
 
 function Test-IsCleanlyUnapplied($item) {
@@ -599,9 +692,9 @@ function Restore-Metric($snap) {
         return
     }
 
-    # External modification guard: refuse to blindly overwrite if metric was changed outside this script.
-    if ([int]$curIp.InterfaceMetric -ne [int]$snap.applied_metric) {
-        throw "adapter '$curAlias' ($($snap.interface_guid)) has current metric $($curIp.InterfaceMetric), which matches neither applied_metric ($($snap.applied_metric)) nor original state; refusing to overwrite external change"
+    # External modification guard: refuse to blindly overwrite if AutomaticMetric mode or value was changed outside this script.
+    if ("$($curIp.AutomaticMetric)" -ne 'Disabled' -or [int]$curIp.InterfaceMetric -ne [int]$snap.applied_metric) {
+        throw "adapter '$curAlias' ($($snap.interface_guid)) has current metric $($curIp.InterfaceMetric) (auto=$($curIp.AutomaticMetric)), which matches neither applied_metric ($($snap.applied_metric), auto=Disabled) nor original state; refusing to overwrite external change"
     }
 
     if ($snap.before.automatic_metric -eq 'Enabled') {
@@ -640,7 +733,7 @@ function Test-RestoredState($state, $failures) {
             }
             if ($q.state -eq 'PRESENT') {
                 $still = @($q.items | Where-Object {
-                    ([int]$_.InterfaceIndex -eq $resolvedIfIndex) -and ($_.NextHop -eq $p.next_hop)
+                    Test-RouteMatchesEntry $_ $resolvedIfIndex $p.next_hop $p.route_metric $p.destination_prefix
                 })
                 if ($still.Count -gt 0) {
                     $failures.Add("verification failed: pinned route $($p.destination_prefix) via $($p.next_hop) (ifIndex=$resolvedIfIndex) is still present in $store")
@@ -708,19 +801,28 @@ function Show-Status($cfg) {
     if ($defQ.state -eq 'UNKNOWN') {
         Write-Warn2 "Default route query returned UNKNOWN: $($defQ.error)"
     } else {
-        $rows = foreach ($r in $defQ.items) {
+        $knownRows = @()
+        $unknownRows = @()
+        foreach ($r in $defQ.items) {
             $ipQ = Get-IPInterfaceByAliasTriState $r.InterfaceAlias
-            $m = if ($ipQ.state -eq 'PRESENT') { [int]$ipQ.items[0].InterfaceMetric } else { 0 }
-            [PSCustomObject]@{ Alias = $r.InterfaceAlias; NextHop = $r.NextHop; Total = [int]$r.RouteMetric + $m }
+            $rawIm = if ($ipQ.state -eq 'PRESENT' -and $ipQ.items.Count -eq 1) { $ipQ.items[0].InterfaceMetric } else { $null }
+            if (Test-StrictInt $rawIm 1 99999) {
+                $knownRows += [PSCustomObject]@{ Alias = $r.InterfaceAlias; NextHop = $r.NextHop; Total = [int]$r.RouteMetric + [int]$rawIm }
+            } else {
+                $unknownRows += [PSCustomObject]@{ Alias = $r.InterfaceAlias; NextHop = $r.NextHop; Total = 'UNKNOWN' }
+            }
         }
-        $rows = @($rows | Sort-Object Total)
+        $knownRows = @($knownRows | Sort-Object Total)
         $first = $true
-        foreach ($r in $rows) {
+        foreach ($r in $knownRows) {
             $mark = if ($first) { '  <- lowest metric' } else { '' }
             $first = $false
             Write-Host ("    {0,-16} gateway {1,-16} total metric {2}{3}" -f $r.Alias, $r.NextHop, $r.Total, $mark)
         }
-        if ($rows.Count -gt 0 -and $rows[0].Alias -ne $cfg.primary_adapter) {
+        foreach ($r in $unknownRows) {
+            Write-Host ("    {0,-16} gateway {1,-16} total metric UNKNOWN (excluded from min-metric comparison)" -f $r.Alias, $r.NextHop)
+        }
+        if ($knownRows.Count -gt 0 -and $knownRows[0].Alias -ne $cfg.primary_adapter) {
             Write-Warn2 "Lowest-metric IPv4 default route is not on primary adapter '$($cfg.primary_adapter)'"
         }
     }
@@ -745,8 +847,8 @@ function Show-Status($cfg) {
     }
 
     Write-Host ''
-    if (Test-Path -LiteralPath $LockPath) {
-        Write-Warn2 "Operation lockfile present: $LockPath (another operation may be running or crashed)"
+    if (Test-OperationLockHeld) {
+        Write-Warn2 "Operation lockfile is actively held by another process: $LockPath"
     }
     if (Test-Path -LiteralPath $StatePath) {
         Write-Info "State snapshot present: $StatePath (rollback will restore it)"
@@ -784,8 +886,11 @@ function Invoke-Apply($cfg) {
         throw "No gateway found on secondary adapter '$($cfg.secondary_adapter)'. Connect it first or set 'secondary_gateway' in the config."
     }
 
+    $secondaryAd = Resolve-UniqueAdapterByGuid $secondarySnap.interface_guid "resolve secondary adapter '$($cfg.secondary_adapter)'"
+    $secondaryIfIndex = [int]$secondaryAd.InterfaceIndex
+
     $state = [ordered]@{
-        version               = 2
+        version               = 3
         created_at            = (Get-Date).ToString('o')
         primary_adapter       = $cfg.primary_adapter
         secondary_adapter     = $cfg.secondary_adapter
@@ -804,10 +909,10 @@ function Invoke-Apply($cfg) {
         }
         $already = $false
         foreach ($e in $rq.items) {
-            if ($e.InterfaceAlias -eq $cfg.secondary_adapter -and $e.NextHop -eq $gw) {
+            if (Test-RouteMatchesEntry $e $secondaryIfIndex $gw ([int]$cfg.route_metric) $p) {
                 $already = $true
             } else {
-                $conflicts += "$p (existing via '$($e.InterfaceAlias)' next-hop $($e.NextHop))"
+                $conflicts += "$p (existing via '$($e.InterfaceAlias)' ifIndex=$($e.InterfaceIndex) next-hop $($e.NextHop))"
             }
         }
         if (-not $already) {
@@ -831,11 +936,16 @@ function Invoke-Apply($cfg) {
         throw ("Refusing to overwrite pre-existing conflicting routes: {0}. Remove or adjust them manually before running apply." -f ($conflicts -join '; '))
     }
 
+    # Pre-write JSON round-trip schema validation (runs for BOTH real apply and -DryRun before any OS mutation)
+    $serialized = $state | ConvertTo-Json -Depth 8
+    $validated = $serialized | ConvertFrom-Json
+    Assert-ValidState $validated
+
     if ($DryRun) {
-        Write-Plan "snapshot original metrics/routes (version=2) -> $StatePath"
+        Write-Plan "snapshot original metrics/routes (version=3, pre-validated) -> $StatePath"
     } else {
         Write-JsonAtomicCreate $StatePath $state
-        Write-Ok "snapshot saved (version=2) -> $StatePath"
+        Write-Ok "snapshot saved (version=3, pre-validated) -> $StatePath"
     }
 
     # ---- 1. interface metrics ----
@@ -900,7 +1010,7 @@ function Invoke-Apply($cfg) {
                 $matched = @()
                 if ($rbRoute.state -eq 'PRESENT') {
                     $matched = @($rbRoute.items | Where-Object {
-                        ([int]$_.InterfaceIndex -eq $curIfIndex) -and ($_.NextHop -eq $d.next_hop)
+                        Test-RouteMatchesEntry $_ $curIfIndex $d.next_hop $d.route_metric $d.destination_prefix
                     })
                 }
                 if ($matched.Count -lt 1) {
@@ -985,9 +1095,7 @@ function Invoke-Rollback {
                 continue
             }
             $rs = @($rq.items | Where-Object {
-                ([int]$_.InterfaceIndex -eq $resolvedIfIndex) -and
-                ($_.NextHop -eq $p.next_hop) -and
-                (-not ($_.PSObject.Properties.Name -contains 'RouteMetric') -or [int]$_.RouteMetric -eq [int]$p.route_metric)
+                Test-RouteMatchesEntry $_ $resolvedIfIndex $p.next_hop $p.route_metric $p.destination_prefix
             })
             foreach ($r in $rs) {
                 if ($DryRun) {

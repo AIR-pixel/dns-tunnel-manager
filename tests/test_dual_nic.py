@@ -96,7 +96,8 @@ param(
     [string]$CfgFile,
     [string]$MockStateFile,
     [string]$Action,
-    [string]$FaultMode = 'none'
+    [string]$FaultMode = 'none',
+    [switch]$DryRun
 )
 
 function Load-MockState {
@@ -230,7 +231,7 @@ function Remove-NetRoute {
     Save-MockState $st
 }
 
-& $ScriptFile -Action $Action -ConfigPath $CfgFile
+& $ScriptFile -Action $Action -ConfigPath $CfgFile -DryRun:$DryRun
 exit $LASTEXITCODE
 '''
 
@@ -308,12 +309,15 @@ class DualNicConfigTests(unittest.TestCase):
             capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, "PowerShell parse errors: " + r.stdout + r.stderr)
 
-        def run_ps(harness, script_copy, cfg_path, mock_path, action, fault="none"):
-            return subprocess.run(
-                [pwsh, "-NoProfile", "-File", harness,
-                 "-ScriptFile", script_copy, "-CfgFile", cfg_path,
-                 "-MockStateFile", mock_path, "-Action", action, "-FaultMode", fault],
-                capture_output=True, text=True, timeout=30)
+        def run_ps(harness, script_copy, cfg_path, mock_path, action, fault="none", dry_run=False):
+            cmd = [
+                pwsh, "-NoProfile", "-File", harness,
+                "-ScriptFile", script_copy, "-CfgFile", cfg_path,
+                "-MockStateFile", mock_path, "-Action", action, "-FaultMode", fault,
+            ]
+            if dry_run:
+                cmd.append("-DryRun")
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
         with tempfile.TemporaryDirectory() as tmp:
             script_copy = os.path.join(tmp, "dual_nic_router.ps1")
@@ -326,7 +330,7 @@ class DualNicConfigTests(unittest.TestCase):
                 src_text,
                 count=1,
             )
-            with open(script_copy, "w", encoding="utf-8") as df:
+            with open(script_copy, "w", encoding="utf-8-sig") as df:
                 df.write(src_text)
             state_path = os.path.join(tmp, "dual_nic_state.json")
             lock_path = os.path.join(tmp, ".dual_nic_router.lock")
@@ -334,7 +338,7 @@ class DualNicConfigTests(unittest.TestCase):
             cfg_path = os.path.join(tmp, "dual_nic_config.json")
             harness = os.path.join(tmp, "harness.ps1")
 
-            with open(harness, "w", encoding="utf-8") as f:
+            with open(harness, "w", encoding="utf-8-sig") as f:
                 f.write(PERSISTENT_HARNESS_PS1)
 
             base_cfg = {
@@ -358,11 +362,11 @@ class DualNicConfigTests(unittest.TestCase):
             r_apply = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
             self.assertEqual(r_apply.returncode, 0, r_apply.stdout + r_apply.stderr)
             self.assertTrue(os.path.isfile(state_path))
-            self.assertFalse(os.path.exists(lock_path))
+            # OS-held lockfile may remain on disk unlocked; verify it is released (not locked)
 
             with open(state_path, encoding="utf-8") as f:
                 snap = json.load(f)
-            self.assertEqual(snap["version"], 2)
+            self.assertEqual(snap["version"], 3)
             by_role = {x["role"]: x for x in snap["interfaces"]}
             self.assertFalse(by_role["primary"]["applied"])
             self.assertTrue(by_role["secondary"]["applied"])
@@ -500,18 +504,85 @@ class DualNicConfigTests(unittest.TestCase):
             )
             os.remove(state_path)
 
-            # G. Concurrent lockfile blocks apply without modifying system
+            # G1. Leftover unlocked lockfile on disk (simulating post-crash remnant) MUST NOT block apply/rollback
             with open(mock_path, "w", encoding="utf-8") as f:
                 json.dump(initial_sys, f)
             with open(lock_path, "w", encoding="utf-8") as f:
-                f.write("held")
+                f.write("stale-after-crash")
+            r_stale_apply = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
+            self.assertEqual(r_stale_apply.returncode, 0, r_stale_apply.stdout + r_stale_apply.stderr)
+            r_stale_rb = run_ps(harness, script_copy, cfg_path, mock_path, "rollback")
+            self.assertEqual(r_stale_rb.returncode, 0, r_stale_rb.stdout + r_stale_rb.stderr)
+            self.assertFalse(os.path.isfile(state_path))
+
+            # G2. Genuinely OS-held lockfile (FileShare.None in live child process) MUST block concurrent apply
+            with open(mock_path, "w", encoding="utf-8") as f:
+                json.dump(initial_sys, f)
+            holder = subprocess.Popen(
+                [pwsh, "-NoProfile", "-Command",
+                 "$fs = [System.IO.File]::Open('%s', [System.IO.FileMode]::OpenOrCreate, "
+                 "[System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); "
+                 "Write-Output 'LOCKED'; [Console]::Out.Flush(); Start-Sleep -Seconds 15; $fs.Dispose()"
+                 % lock_path.replace("'", "''")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
             try:
+                ready = holder.stdout.readline().strip()
+                self.assertEqual(ready, "LOCKED")
                 r_lock = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
                 self.assertNotEqual(r_lock.returncode, 0)
                 self.assertFalse(os.path.isfile(state_path))
+                with open(mock_path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), initial_sys)
             finally:
-                if os.path.exists(lock_path):
-                    os.remove(lock_path)
+                holder.terminate()
+                try:
+                    holder.wait(timeout=5)
+                except Exception:
+                    holder.kill()
+                for stream in (holder.stdout, holder.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+            # J. Legacy schema version=2 snapshot MUST be rejected for auto-rollback and preserved untouched
+            with open(mock_path, "w", encoding="utf-8") as f:
+                json.dump(initial_sys, f)
+            legacy_v2 = {
+                "version": 2,
+                "created_at": "2026-12-19T00:00:00Z",
+                "primary_adapter": "Wi-Fi",
+                "secondary_adapter": "Ethernet",
+                "interfaces": [],
+                "pinned_routes": [],
+                "replaced_routes": [],
+                "removed_ipv6_defaults": [],
+            }
+            legacy_raw = json.dumps(legacy_v2)
+            with open(state_path, "w", encoding="utf-8") as f:
+                f.write(legacy_raw)
+            r_v2 = run_ps(harness, script_copy, cfg_path, mock_path, "rollback")
+            self.assertNotEqual(r_v2.returncode, 0)
+            self.assertIn("version=2", r_v2.stdout + r_v2.stderr)
+            self.assertTrue(os.path.isfile(state_path), "Legacy v2 snapshot MUST be preserved untouched")
+            with open(state_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), legacy_raw)
+            os.remove(state_path)
+
+            # K. Pre-write validation rejects invalid raw adapter metric (0 / null) BEFORE any OS mutation (apply & DryRun)
+            for bad_metric in (0, None):
+                bad_sys = copy.deepcopy(initial_sys)
+                bad_sys["adapters"][1]["InterfaceMetric"] = bad_metric
+                with open(mock_path, "w", encoding="utf-8") as f:
+                    json.dump(bad_sys, f)
+                for is_dry in (True, False):
+                    r_bad = run_ps(harness, script_copy, cfg_path, mock_path, "apply", dry_run=is_dry)
+                    self.assertNotEqual(r_bad.returncode, 0, "bad metric %r dry=%s should fail" % (bad_metric, is_dry))
+                    self.assertFalse(os.path.isfile(state_path))
+                    with open(mock_path, encoding="utf-8") as f:
+                        self.assertEqual(json.load(f), bad_sys)
 
             # H. Conflicting pre-existing route aborts apply without writing snapshot
             conf_sys = copy.deepcopy(initial_sys)
