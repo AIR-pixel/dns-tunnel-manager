@@ -36,7 +36,7 @@ This directory is an **optional** add-on for `dns-tunnel-manager`. It is indepen
 2. **钉住路由（pinned routes）**：把配置里的解析器主机路由（`/32`）或内网网段（CIDR）以低路由跃点指向副网卡网关；最长前缀匹配会让这些目标优先走副网卡。
 3. **可选 IPv6 处理**：副网卡如果学到了 IPv6 默认路由 `::/0`，可选择移除，避免 AAAA 流量走进内部网络。
 4. **Dry-run 预览**：`-DryRun` 只打印计划中的跃点和路由变更，不修改路由表、不写状态文件，也不需要管理员权限。
-5. **原子状态备份 + 一键回滚**：`apply` 在任何修改之前，先把原始接口跃点设置（含是否自动跃点）、将被替换的已有路由、将被移除的 IPv6 默认路由写入同目录的 `dual_nic_state.json`（先写临时文件再替换）。`rollback` 读取快照：删除本脚本添加的钉住路由，恢复被替换的路由、IPv6 默认路由和原始跃点设置，最后删除快照。
+5. **原子状态备份 + 失败保快照回滚**：`apply` 在任何修改之前，要求完整采集主/副两张网卡的 IPv4 跃点快照，使用唯一 GUID 临时文件与非覆盖原子移动写入同目录的 `dual_nic_state.json`；若检测到已有冲突路由则直接中止，不静默覆盖。`rollback` 先校验快照版本（`version=1`）和必需字段，再逐项恢复；**仅当全部恢复步骤均成功时才删除快照，任一步失败都会保留快照并退出码 `2`**。
 6. **防止覆盖原始快照**：如果快照已存在，再次 `apply` 会直接拒绝，避免把「已应用后的状态」当成原始状态保存；请先 `rollback`。
 
 ### 使用
@@ -80,7 +80,8 @@ powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action rollback
 
 - 钉住路由写入持久存储（`PersistentStore`），重启后仍保留；回滚会一并删除。
 - 副网卡上的 IPv6 默认路由如果被路由器的 RA 广播重新下发，可能会再次出现。
-- 如果某个钉住前缀原来已有走其它网卡的路由，`apply` 会先保存并移除它，`rollback` 时再恢复。
+- 为避免破坏已有路由或动态 DHCP/RA 路由语义，当前实验版默认**拒绝覆盖已有冲突路由**，并**禁用自动删除动态 IPv6 默认路由**（`remove_secondary_ipv6_default_route` 必须为 JSON 布尔值 `false`）。
+- 脚本已通过 Linux PowerShell 7.4 语法检查与回滚故障注入模拟测试，但**尚未在真实 Windows 10/11 主机上实机验证**；首次使用前请先在可恢复环境中运行 `-Action status` 和 `-Action apply -DryRun`。
 
 ---
 

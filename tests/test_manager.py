@@ -77,11 +77,42 @@ class ConfigDefaultsTests(unittest.TestCase):
         with open(os.path.join(ROOT, "config.example.json"), encoding="utf-8") as f:
             data = json.load(f)
         self.assertEqual(data["domain"], "t.example.com")
-        self.assertEqual(data["server_ip"], "203.0.113.10")
-        self.assertTrue(data["fallback_resolver"].startswith("1.1.1.1"))
         merged = cfg.merge_config(data)
         for k in cfg.DEFAULTS:
             self.assertEqual(merged[k], cfg.DEFAULTS[k], k)
+
+    def test_example_contains_only_supported_keys(self):
+        with open(os.path.join(ROOT, "config.example.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        non_comment = {k for k in data if not k.startswith("_")}
+        self.assertEqual(non_comment, set(cfg.DEFAULTS.keys()))
+
+    def test_checked_int_and_merge_reject_bool_and_out_of_range(self):
+        with self.assertRaises(ValueError):
+            cfg.checked_int(True, "agg_port", 1, 65535)
+        with self.assertRaises(ValueError):
+            cfg.checked_int(0, "agg_port", 1, 65535)
+        with self.assertRaises(ValueError):
+            cfg.checked_int(70000, "agg_port", 1, 65535)
+        merged, warnings = cfg.merge_config_with_warnings({
+            "agg_port": True,
+            "http_port": 70000,
+            "default_routes": 99,
+            "client_base": 60000,
+        })
+        self.assertEqual(merged["agg_port"], cfg.DEFAULTS["agg_port"])
+        self.assertEqual(merged["http_port"], cfg.DEFAULTS["http_port"])
+        self.assertEqual(merged["default_routes"], cfg.DEFAULTS["default_routes"])
+        self.assertEqual(merged["client_base"], 60000)
+        self.assertGreaterEqual(len(warnings), 3)
+
+        merged2, warnings2 = cfg.merge_config_with_warnings({
+            "client_base": 65534,
+            "default_routes": 4,
+        })
+        self.assertEqual(merged2["client_base"], cfg.DEFAULTS["client_base"])
+        self.assertEqual(merged2["default_routes"], cfg.DEFAULTS["default_routes"])
+        self.assertTrue(any("65535" in w for w in warnings2))
 
     def test_merge_overrides_and_ignores_bad_values(self):
         merged = cfg.merge_config({
@@ -133,7 +164,8 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(cfg.AGG_SCRIPT))
         self.assertTrue(os.path.isfile(cfg.BRIDGE_SCRIPT))
         self.assertTrue(os.path.isfile(cfg.TUN_GUARD_SCRIPT))
-        self.assertTrue(os.path.isfile(cfg.TUN_CONF))
+        self.assertTrue(cfg.TUN_CONF.endswith("singbox-tun-global.json"))
+        self.assertFalse(cfg.TUN_CONF.endswith(".example.json"))
 
 
 class ProbePrimitiveTests(unittest.TestCase):
@@ -316,7 +348,7 @@ class ParallelProbeTests(unittest.TestCase):
 
 
 class SweepTests(unittest.TestCase):
-    def test_cmdline_match_skips_current_pid_and_gui(self):
+    def test_sweep_never_terminates_unrelated_or_unowned_processes(self):
         me = 4242
         procs = [
             (100, "python.exe", r"C:\Py\python.exe C:\app\src\socks_aggregator.py --listen 7000"),
@@ -330,6 +362,7 @@ class SweepTests(unittest.TestCase):
             (108, "Python.EXE", r"D:\app\src\SOCKS_AGGREGATOR.PY"),
         ]
         killed = []
+        logs = []
 
         def kill(pid):
             self.assertNotEqual(int(pid), me)
@@ -337,13 +370,24 @@ class SweepTests(unittest.TestCase):
             return True
 
         got = proc.sweep_leftovers(
-            processes=procs, current_pid=me, kill_fn=kill, log=lambda m: None)
-        self.assertEqual(killed, [100, 101, 103, 108])
-        self.assertEqual(got, killed)
+            processes=procs, current_pid=me, kill_fn=kill, log=logs.append)
+        self.assertEqual(killed, [])
+        self.assertEqual(got, [])
+        self.assertNotIn(108, killed)
+        self.assertNotIn(103, killed)
+        self.assertTrue(any("不自动终止" in m for m in logs))
+
+        got2 = proc.sweep_leftovers(
+            processes=procs, current_pid=me, kill_fn=kill,
+            log=lambda m: None, owned_pids={100, me, 102})
+        self.assertEqual(got2, [100])
+        self.assertEqual(killed, [100])
+        self.assertNotIn(108, killed)
         self.assertFalse(proc.is_leftover_process(
-            me, "python.exe", r"python.exe socks_aggregator.py", me))
-        self.assertFalse(proc.is_leftover_process(0, "slipstream-client.exe", "", me))
-        self.assertFalse(proc.is_leftover_process("x", "slipstream-client.exe", "", me))
+            me, "python.exe", r"python.exe socks_aggregator.py", me, owned_pids={me}))
+        self.assertFalse(proc.is_leftover_process(0, "slipstream-client.exe", "", me, owned_pids={0}))
+        self.assertFalse(proc.is_leftover_process("x", "slipstream-client.exe", "", me, owned_pids={1}))
+        self.assertFalse(proc.kill_image("slipstream-client.exe"))
 
     def test_kill_pid_rejects_self_and_invalid(self):
         self.assertFalse(proc.kill_pid(os.getpid()))
@@ -578,22 +622,34 @@ class TunnelArgvTests(unittest.TestCase):
 
 
 class AdapterScriptTests(unittest.TestCase):
-    def test_shared_cleanup_script(self):
+    def test_shared_cleanup_script_refuses_unverified_adapter_deletion(self):
         plain = proc.tun_adapter_cleanup_ps(None)
-        self.assertIn("Stop-Process -Force", plain)
-        self.assertIn("sing-tun|wintun", plain)
-        self.assertIn("Remove-NetAdapter", plain)
-        self.assertIn("ipconfig /flushdns | Out-Null", plain)
-        self.assertNotIn("--tun-only", plain)
+        self.assertIn("Adapter ownership is not verified", plain)
+        self.assertNotIn("Remove-NetAdapter", plain)
+        self.assertNotIn("Disable-NetAdapter", plain)
+        self.assertNotIn("Stop-Process", plain)
         with_tun = proc.tun_adapter_cleanup_ps(r"C:\app\src\scripts\stop-tun.ps1")
         self.assertIn("& 'C:\\app\\src\\scripts\\stop-tun.ps1' --tun-only", with_tun)
-        self.assertIn("ipconfig /flushdns", with_tun)
+        self.assertIn("exit $LASTEXITCODE", with_tun)
 
-    def test_stop_tun_script_uses_src_dir_for_logs(self):
-        with open(cfg.STOP_TUN, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+    def test_stop_tun_script_hardening_and_bom(self):
+        with open(cfg.STOP_TUN, "rb") as fb:
+            raw = fb.read()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "stop-tun.ps1 must have UTF-8 BOM for PowerShell 5.1")
+        text = raw.decode("utf-8-sig")
         self.assertIn("--tun-only", text)
         self.assertIn("Split-Path -Parent (Split-Path -Parent", text)
+        self.assertIn("$ErrorActionPreference = 'Stop'", text)
+        self.assertNotIn("Remove-NetAdapter", text)
+        self.assertNotIn("source=dhcp", text)
+        self.assertNotIn("Set-ItemProperty", text)
+        self.assertNotIn("InternetSetOption", text)
+        self.assertIn("TotalMetric", text)
+
+    def test_launch_vbs_writes_unicode_ps1(self):
+        with open(os.path.join(ROOT, "launch_gui.vbs"), encoding="utf-8") as f:
+            vbs = f.read()
+        self.assertIn("CreateTextFile(ps1, True, True)", vbs)
 
 
 if __name__ == "__main__":

@@ -515,5 +515,77 @@ class AggregatorUpgradeTests(unittest.TestCase):
                 recovered_srv.close()
 
 
+
+class FailClosedAndLifecycleTests(unittest.TestCase):
+    def test_tun_guard_fails_closed_on_missing_corrupt_or_invalid_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            missing = os.path.join(d, "missing.json")
+            self.assertFalse(tun_guard.should_cleanup_for_generation(1, state_path=missing))
+            self.assertFalse(tun_guard.should_cleanup_for_generation(0, state_path=missing))
+            self.assertFalse(tun_guard.should_cleanup_for_generation(-1, state_path=missing))
+            self.assertFalse(tun_guard.should_cleanup_for_generation(True, state_path=missing))
+
+            corrupt = os.path.join(d, "corrupt.json")
+            with open(corrupt, "w", encoding="utf-8") as f:
+                f.write("{broken json")
+            self.assertFalse(tun_guard.should_cleanup_for_generation(1, state_path=corrupt))
+
+            called = []
+            self.assertFalse(tun_guard.guarded_cleanup(
+                1, state_path=corrupt, cleanup_fn=lambda: called.append(1) or True))
+            self.assertEqual(called, [])
+
+    def test_tun_guard_preserves_state_when_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            state_path = os.path.join(d, ".tun_state.json")
+            tun_guard.write_tun_generation(3, state_path=state_path, pid=9999)
+            self.assertEqual(tun_guard.read_tun_generation(state_path), 3)
+            ok = tun_guard.guarded_cleanup(3, state_path=state_path, cleanup_fn=lambda: False)
+            self.assertFalse(ok)
+            self.assertTrue(os.path.isfile(state_path))
+
+    def test_resolver_bench_json_outputs_strict_json_on_timeout(self):
+        # Bind a UDP socket that never replies so probe times out (min_ms/median_ms = inf internally)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        try:
+            r = subprocess.run(
+                [sys.executable, os.path.join(SRC, "gui_core", "resolver_bench.py"),
+                 "--resolvers", "127.0.0.1:%d" % port,
+                 "--attempts", "1", "--timeout", "0.15", "--json"],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        finally:
+            sock.close()
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Infinity", r.stdout)
+        self.assertNotIn("NaN", r.stdout)
+        data = json.loads(r.stdout)
+        self.assertIsNone(data["best"])
+        self.assertEqual(len(data["results"]), 1)
+        self.assertIsNone(data["results"][0]["min_ms"])
+        self.assertIsNone(data["results"][0]["median_ms"])
+
+    def test_tunnel_running_checks_live_child_processes(self):
+        class DummyProc:
+            def __init__(self, rc=None):
+                self.rc = rc
+            def poll(self):
+                return self.rc
+
+        t = tunnelmod.Tunnel(lambda m: None)
+        self.assertFalse(t.running())
+        self.assertFalse(t.has_live_children())
+
+        p = DummyProc(None)
+        t.clients = [(7001, p)]
+        self.assertTrue(t.running())
+        self.assertTrue(t.has_live_children())
+
+        p.rc = 0
+        self.assertFalse(t.running())
+        self.assertFalse(t.has_live_children())
+
+
 if __name__ == "__main__":
     unittest.main()

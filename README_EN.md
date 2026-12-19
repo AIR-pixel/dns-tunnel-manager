@@ -1,6 +1,8 @@
-# DNS Tunnel Manager
+# DNS Tunnel Manager (Experimental / Alpha)
 
-A closed-loop Windows runtime and client manager for DNS tunnels, built for [Slipstream](https://github.com/EndPositive/slipstream). It connects **Concurrent Resolver Auto-Bench → EWMA Latency-Aware Multi-Route Aggregation (with Circuit-Breaker Quarantine) → 3-Layer Health Probing & Generation-Guarded Self-Healing → TUN Cleanup Guard** with zero third-party runtime dependencies (100% Python standard library).
+> **Experimental Status**: This project is currently **Experimental / Alpha** and is not yet recommended as a Stable release for elevated network modifications on production or remote-managed hosts. All pure-Python loopback/mock unit tests and Linux PowerShell 7.4 syntax + fault-injection mock tests pass, while **real Windows 10/11 (Windows PowerShell 5.1 / PowerShell 7) host verification is still pending**.
+
+A Windows runtime and client manager for DNS tunnels, designed to work with external binaries ([Slipstream](https://github.com/EndPositive/slipstream) and optionally `sing-box.exe`). The Python runtime requires **zero third-party Python packages** (100% Python 3.8+ standard library) and connects **Concurrent Resolver Auto-Bench → EWMA Latency-Aware Multi-Route Aggregation (with Circuit-Breaker Quarantine) → 3-Layer Health Probing & Generation-Guarded Self-Healing → Fail-Closed TUN State Guard**.
 
 Intended for transport research on restricted networks and captive portals, and for testing on networks you are authorized to use and manage.
 
@@ -140,7 +142,7 @@ python -m pytest -q
 python -m unittest discover -s tests
 ```
 
-All **41 unit tests** run cross-platform without Windows or external tunnel binaries.
+All pure-Python unit tests run cross-platform without Windows or external tunnel binaries; when `pwsh` is installed, PowerShell syntax and dual-NIC rollback fault-injection mock tests also run automatically.
 
 ## Optional Add-on: Dual-NIC Split Routing (`extras/dual-nic/`)
 
