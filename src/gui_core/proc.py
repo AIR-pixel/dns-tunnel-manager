@@ -35,6 +35,25 @@ class ResourceState:
     UNKNOWN = "unknown"
 
 
+class Ownership:
+    """资源归属语义，与存在性（ResourceState）严格分离。"""
+
+    OWNED = "owned"
+    FOREIGN = "foreign"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
+
+
+def confirmed_exited(proc):
+    """仅当进程对象为 None 或 poll() 明确返回非 None 退出码时返回 True。"""
+    if proc is None:
+        return True
+    try:
+        return proc.poll() is not None
+    except OSError:
+        return False
+
+
 def _hidden_kwargs():
     if not IS_WIN:
         return {}
@@ -343,7 +362,7 @@ def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None,
     return killed
 
 
-def tun_adapter_cleanup_ps(stop_tun=None):
+def tun_adapter_cleanup_ps(stop_tun=None, state_path=None):
     """生成 TUN 清理/诊断的 PowerShell 命令片段。
 
     安全约束：
@@ -354,6 +373,9 @@ def tun_adapter_cleanup_ps(stop_tun=None):
     """
     if stop_tun:
         quoted = stop_tun.replace("'", "''")
+        if state_path:
+            qstate = os.path.abspath(state_path).replace("'", "''")
+            return "& '%s' -StatePath '%s' --tun-only; exit $LASTEXITCODE" % (quoted, qstate)
         return "& '%s' --tun-only; exit $LASTEXITCODE" % quoted
     return (
         "Write-Warning 'Adapter ownership is not verified; "
@@ -361,9 +383,9 @@ def tun_adapter_cleanup_ps(stop_tun=None):
     )
 
 
-def cleanup_tun_adapter(stop_tun=None, timeout=25):
+def cleanup_tun_adapter(stop_tun=None, timeout=25, state_path=None):
     """执行受控的 TUN 清理脚本。仅当退出码为 0 时返回 True。"""
-    ps = tun_adapter_cleanup_ps(stop_tun)
+    ps = tun_adapter_cleanup_ps(stop_tun, state_path=state_path)
     try:
         res = run_hidden(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -374,12 +396,15 @@ def cleanup_tun_adapter(stop_tun=None, timeout=25):
         return False
 
 
-def run_stop_tun(elevated_runas=None, timeout=20):
-    """调用 stop-tun.ps1 --tun-only。仅在返回码为 0（或提权发起成功）时返回 True。"""
+def run_stop_tun(elevated_runas=None, timeout=20, state_path=None):
+    """调用 stop-tun.ps1 --tun-only。仅在返回码为 0 时返回 True。"""
     if not os.path.exists(STOP_TUN):
         return False
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-           "-File", STOP_TUN, "--tun-only"]
+           "-File", STOP_TUN]
+    if state_path:
+        cmd.extend(["-StatePath", os.path.abspath(state_path)])
+    cmd.append("--tun-only")
     try:
         if elevated_runas:
             return bool(elevated_runas(cmd))

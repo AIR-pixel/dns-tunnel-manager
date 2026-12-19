@@ -4,10 +4,10 @@
 tun_guard.py -- TUN 全局模式的看门狗与清理（含代际防误杀，fail-closed）
 
 安全原则：
-  1. 状态文件缺失、损坏、格式无效或代际号非法时，默认拒绝执行破坏性清理（fail-closed）。
-  2. 仅当 --generation 为正整数且与 .tun_state.json 中记录的代际号严格一致时，
-     才允许调用 stop-tun.ps1 --tun-only。
-  3. 仅当清理脚本返回退出码 0 时才移除状态文件；清理失败时保留状态文件并向上汇报失败。
+  1. 状态文件缺失、损坏、格式无效、version 不匹配或代际号非法时，默认拒绝执行清理（fail-closed）。
+  2. 仅当 --generation 为严格正整数且与状态文件中记录的代际号一致时，
+     才允许调用 stop-tun.ps1 --tun-only（并显式传入相同的 -StatePath）。
+  3. 清理回调必须显式返回 True（None/0/False 均视为失败）；仅当清理成功且状态文件成功删除时返回 True。
 
 用法：
     python tun_guard.py --parent 1234 --generation 1
@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from ctypes import wintypes
+from enum import Enum
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -60,6 +61,15 @@ except ImportError:
                 return int(gen) == self._gen
 
 
+class CleanupResult(str, Enum):
+    """TUN 清理结果的显式枚举，避免静默把未知或部分失败折叠为成功。"""
+    SUCCESS = "success"
+    NOTHING_OWNED = "nothing_owned"
+    OWNERSHIP_UNKNOWN = "ownership_unknown"
+    PARTIAL_FAILURE = "partial_failure"
+    STATE_UNAVAILABLE = "state_unavailable"
+
+
 STATE = os.path.join(HERE, "_logs", ".tun_state.json")
 LOG = os.path.join(HERE, "_logs", "tun_guard.log")
 IS_WIN = os.name == "nt"
@@ -84,25 +94,20 @@ def log(msg):
 
 
 def _parse_positive_int(val):
-    if isinstance(val, bool):
-        return None
-    try:
-        n = int(val)
-    except (TypeError, ValueError):
-        return None
-    return n if n > 0 else None
+    """严格正整数检查：拒绝 bool、float、str 与 <= 0。"""
+    if type(val) is int and val > 0:
+        return val
+    return None
 
 
-def write_tun_generation(gen, state_path=STATE, pid=None, adapter_guid=None):
+def write_tun_generation(gen, state_path=STATE, pid=None):
     """原子写入当前 TUN 状态与代际号，供跨进程看门狗与清理脚本核对。
 
-    写入失败时向上抛出 OSError/ValueError，绝不静默吞错。
+    写入失败或参数非法时向上抛出 OSError/ValueError，绝不静默吞错。
     """
     gen_int = _parse_positive_int(gen)
     if gen_int is None:
         raise ValueError("generation must be a positive integer")
-    parent = os.path.dirname(os.path.abspath(state_path))
-    os.makedirs(parent, exist_ok=True)
     body = {
         "version": STATE_VERSION,
         "generation": gen_int,
@@ -110,10 +115,12 @@ def write_tun_generation(gen, state_path=STATE, pid=None, adapter_guid=None):
     }
     if pid is not None:
         pid_int = _parse_positive_int(pid)
-        if pid_int is not None:
-            body["pid"] = pid_int
-    if adapter_guid:
-        body["adapter_guid"] = str(adapter_guid)
+        if pid_int is None:
+            raise ValueError("pid must be a positive integer")
+        body["pid"] = pid_int
+
+    parent = os.path.dirname(os.path.abspath(state_path))
+    os.makedirs(parent, exist_ok=True)
     payload = json.dumps(body, ensure_ascii=False)
     fd, tmp_path = tempfile.mkstemp(prefix=".tun_state_", dir=parent)
     try:
@@ -129,7 +136,7 @@ def write_tun_generation(gen, state_path=STATE, pid=None, adapter_guid=None):
 
 
 def read_tun_state(state_path=STATE):
-    """读取完整 TUN 状态字典；缺失、损坏或非法时返回 None。"""
+    """读取并严格校验完整 TUN 状态字典；缺失、损坏、version 不匹配或字段非法时返回 None。"""
     if not state_path or not os.path.isfile(state_path):
         return None
     try:
@@ -137,17 +144,22 @@ def read_tun_state(state_path=STATE):
             data = json.load(f)
     except Exception:
         return None
-    if not isinstance(data, dict):
+    if type(data) is not dict:
+        return None
+    version = data.get("version")
+    if type(version) is not int or version != STATE_VERSION:
         return None
     gen = _parse_positive_int(data.get("generation"))
     if gen is None:
         return None
-    data["generation"] = gen
+    if "pid" in data and data["pid"] is not None:
+        if _parse_positive_int(data["pid"]) is None:
+            return None
     return data
 
 
 def read_tun_generation(state_path=STATE):
-    """读取当前 TUN 代际号；状态文件缺失或损坏时返回 None。"""
+    """读取当前 TUN 代际号；状态文件缺失、损坏或非法时返回 None。"""
     data = read_tun_state(state_path)
     if not data:
         return None
@@ -157,8 +169,8 @@ def read_tun_generation(state_path=STATE):
 def should_cleanup_for_generation(expected_gen, state_path=STATE):
     """判断代际 expected_gen 的看门狗是否有权执行清理（严格 fail-closed）。
 
-    - expected_gen 非法或 <= 0：拒绝清理（返回 False）。
-    - 状态文件不存在、损坏或不可读：拒绝清理（返回 False）。
+    - expected_gen 非法（非严格正整数）：拒绝清理（返回 False）。
+    - 状态文件不存在、损坏、version 不匹配或不可读：拒绝清理（返回 False）。
     - 状态文件记录的代际号 != expected_gen：说明已有新代际接管，拒绝清理。
     """
     expected = _parse_positive_int(expected_gen)
@@ -211,44 +223,62 @@ def is_admin():
         return False
 
 
-def cleanup():
-    """调用 stop-tun.ps1 --tun-only 执行受控清理，仅退出码为 0 时返回 True。"""
+def cleanup_with_result(state_path=STATE):
+    """调用 stop-tun.ps1 --tun-only 执行受控清理，返回 CleanupResult。"""
     if not os.path.exists(STOP_PS1):
         log("stop-tun.ps1 not found")
-        return False
+        return CleanupResult.STATE_UNAVAILABLE
+    cmd = [
+        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", STOP_PS1, "-StatePath", os.path.abspath(state_path), "--tun-only",
+    ]
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-File", STOP_PS1, "--tun-only"],
+            cmd,
             capture_output=True, text=True, errors="replace",
             creationflags=CREATE_NO_WINDOW, timeout=180)
         log("stop-tun --tun-only rc={}".format(r.returncode))
         if r.returncode != 0 and r.stderr:
             log("stop-tun stderr: {}".format(r.stderr.strip()[:300]))
-        return r.returncode == 0
+        if r.returncode == 0:
+            return CleanupResult.SUCCESS
+        if r.returncode == 3:
+            return CleanupResult.OWNERSHIP_UNKNOWN
+        if r.returncode == 10:
+            return CleanupResult.STATE_UNAVAILABLE
+        return CleanupResult.PARTIAL_FAILURE
     except Exception as e:
         log("cleanup failed: {}".format(e))
-        return False
+        return CleanupResult.PARTIAL_FAILURE
+
+
+def cleanup(state_path=STATE):
+    """调用 stop-tun.ps1 --tun-only 执行受控清理，仅退出码为 0 时返回 True。"""
+    return cleanup_with_result(state_path=state_path) == CleanupResult.SUCCESS
 
 
 def guarded_cleanup(expected_gen, state_path=STATE, cleanup_fn=None):
     """带代际校验的清理入口（fail-closed）：
-    仅当代际严格匹配时执行 cleanup_fn；仅当 cleanup_fn 未返回 False 时移除状态文件。
+    仅当代际严格匹配时执行 cleanup_fn；
+    仅当 cleanup_fn 显式返回 True（或 CleanupResult.SUCCESS / NOTHING_OWNED）
+    且状态文件删除成功时返回 True。
     """
     if not should_cleanup_for_generation(expected_gen, state_path=state_path):
         log("skip cleanup (fail-closed): expected={} current={}".format(
             expected_gen, read_tun_generation(state_path)))
         return False
-    fn = cleanup_fn or cleanup
+    fn = cleanup_fn if cleanup_fn is not None else (lambda: cleanup(state_path=state_path))
     res = fn()
-    if res is False:
-        log("cleanup reported failure; preserving state file {}".format(state_path))
+    succeeded = (res is True) or (res in (CleanupResult.SUCCESS, CleanupResult.NOTHING_OWNED))
+    if not succeeded:
+        log("cleanup did not confirm success (res={!r}); preserving state file {}".format(res, state_path))
         return False
     if should_cleanup_for_generation(expected_gen, state_path=state_path):
         try:
             os.remove(state_path)
-        except Exception as e:
+        except OSError as e:
             log("failed to remove state file {}: {}".format(state_path, e))
+            return False
     return True
 
 

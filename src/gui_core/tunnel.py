@@ -11,7 +11,7 @@ from gui_core.config import (
     HTTP_PORT, MAX_THREADS, RESOLVER,
 )
 from gui_core.probes import port_listening
-from gui_core.proc import popen
+from gui_core.proc import confirmed_exited, popen
 
 
 class GenerationGuard:
@@ -154,43 +154,69 @@ class Tunnel:
             time.sleep(0.2)
         return False
 
+    def _terminate_proc(self, p):
+        """尽力终止单个本实例子进程，返回 confirmed_exited(p)。"""
+        if confirmed_exited(p):
+            return True
+        try:
+            p.terminate()
+        except Exception:
+            pass
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        if confirmed_exited(p):
+            return True
+        try:
+            p.kill()
+        except Exception:
+            pass
+        try:
+            p.wait(timeout=1)
+        except Exception:
+            pass
+        return confirmed_exited(p)
+
     def _stop_locked(self):
-        """内部停止，调用方必须已持有 _lock。"""
+        """内部停止，调用方必须已持有 _lock。
+
+        仅移除已确认退出（poll() is not None）的句柄；未确认退出的进程句柄予以保留，
+        绝不清空记录后假报停止成功。
+        """
         for _, p in self.clients:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        for _, p in self.clients:
-            try:
-                p.wait(timeout=2)
-            except Exception:
+            if not confirmed_exited(p):
                 try:
-                    p.kill()
+                    p.terminate()
                 except Exception:
                     pass
-        self.clients = []
 
-        for proc in (self.agg, self.bridge):
-            if proc:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-        self.agg = None
-        self.bridge = None
-        self.threads = 0
+        remaining_clients = []
+        for port, p in self.clients:
+            if not self._terminate_proc(p):
+                remaining_clients.append((port, p))
+        self.clients = remaining_clients
+
+        if self.agg is not None and self._terminate_proc(self.agg):
+            self.agg = None
+        if self.bridge is not None and self._terminate_proc(self.bridge):
+            self.bridge = None
+
+        self.threads = len(self.clients)
+        return not self.clients and self.agg is None and self.bridge is None
 
     def stop(self, quiet=False):
         with self._lock:
             self.guard.next_generation()
-            self._stop_locked()
+            all_exited = self._stop_locked()
+        if not all_exited:
+            msg = "部分本实例子进程未确认退出，已保留管理记录"
+            if not quiet:
+                self.log("[X] " + msg)
+            return False, msg
         if not quiet:
             self.log("已停止")
+        return True, "已停止"
 
     def stop_if_current(self, gen, quiet=False):
         """仅当当前代际仍为 gen 时执行停止，防止旧代际看门狗/探针误杀新隧道。"""
@@ -198,7 +224,11 @@ class Tunnel:
             if not self.guard.is_current(gen):
                 return False
             self.guard.next_generation()
-            self._stop_locked()
+            all_exited = self._stop_locked()
+        if not all_exited:
+            if not quiet:
+                self.log("[X] 部分本实例子进程未确认退出，已保留管理记录")
+            return False
         if not quiet:
             self.log("已停止")
         return True

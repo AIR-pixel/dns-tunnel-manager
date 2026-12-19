@@ -1,22 +1,38 @@
 ﻿#Requires -Version 5.1
-# stop-tun.ps1 -- Safe, ownership-verified TUN stop & read-only network diagnostics.
+# stop-tun.ps1 -- Ownership-verified TUN process stop & read-only network diagnostics.
 # Run from an elevated (Administrator) PowerShell.
 #
+# In this experimental release:
+#   - ONLY stops the sing-box PID explicitly recorded in .tun_state.json (when still alive
+#     and matching process name sing-box/sing_box).
+#   - NEVER kills processes globally by image name or listening port.
+#   - NEVER disables/removes network adapters, modifies routes, resets DNS to DHCP, or
+#     alters WinINET/WinHTTP/environment proxy settings (all network checks are read-only).
+#
 # Exit codes:
-#   0  - Completed without errors
+#   0  - Completed cleanly (owned PID stopped or already exited; read-only diagnostics ok)
 #   1  - Parameter or configuration error
-#   2  - Partial failure
-#   3  - Ownership unverified (refused destructive modification)
+#   2  - Partial failure (failed to stop owned PID or read-only diagnostic error)
+#   3  - Ownership unverified (missing/invalid PID in state or PID reused by another process)
 #   5  - Insufficient privileges (not running as Administrator)
-#   10 - State or required Windows networking cmdlets unavailable
+#   10 - State file missing/corrupt/unsupported version, or required cmdlets unavailable
+
+param(
+    [string]$StatePath = '',
+    [switch]$TunOnly,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs
+)
 
 $ErrorActionPreference = 'Stop'
 
 # This script lives in src/scripts/; runtime files live in src/.
 $scriptDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $logPath = Join-Path $scriptDir '.stop-tun.log'
-$statePath = Join-Path (Join-Path $scriptDir '_logs') '.tun_state.json'
-$tunOnly = $args -contains '--tun-only'
+if (-not $StatePath) {
+    $StatePath = Join-Path (Join-Path $scriptDir '_logs') '.tun_state.json'
+}
+$tunOnlyEffective = [bool]$TunOnly -or ($ExtraArgs -contains '--tun-only')
 
 function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
@@ -29,15 +45,30 @@ function Write-Log {
     }
 }
 
+function Test-StrictPositiveInt {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    if ($Value -is [bool]) { return $false }
+    if (($Value -is [int]) -or ($Value -is [long])) {
+        return ([long]$Value -gt 0 -and [long]$Value -le [int]::MaxValue)
+    }
+    return $false
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return ([Security.Principal.WindowsPrincipal]$id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 # ---- admin guard ----
-$__isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $__isAdmin) {
+if (-not (Test-IsAdmin)) {
     $msg = @(
         'stop-tun.ps1 needs administrator rights.',
         '',
         'Without elevation it cannot:',
         '  - stop an elevated sing-box process owned by this manager',
-        '  - inspect or clean verified TUN state',
+        '  - inspect verified TUN state',
         '',
         'Run from an elevated PowerShell (Run as administrator).'
     ) -join [Environment]::NewLine
@@ -64,94 +95,91 @@ if ($missingCmds.Count -gt 0) {
     exit 10
 }
 
-Write-Log ('==== stop-tun start (tunOnly={0}) ====' -f $tunOnly)
+Write-Log ('==== stop-tun start (tunOnly={0}, statePath={1}) ====' -f $tunOnlyEffective, $StatePath)
 
 $failures = New-Object 'System.Collections.Generic.List[string]'
 $ownershipUnverified = $false
 
-# ---- 1. Load ownership state (fail-closed) ----
-$state = $null
-if (Test-Path -LiteralPath $statePath) {
-    try {
-        $rawState = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8
-        $state = $rawState | ConvertFrom-Json
-    } catch {
-        Write-Log ("state file unreadable or corrupt ({0}): {1}" -f $statePath, $_.Exception.Message) 'ERROR'
-        exit 10
-    }
-} else {
-    Write-Log ("no state file found at {0}; refusing destructive global cleanup" -f $statePath) 'WARN'
-    $ownershipUnverified = $true
+# ---- 1. Load & strictly validate ownership state (fail-closed) ----
+if (-not (Test-Path -LiteralPath $StatePath)) {
+    Write-Log ("state file not found at {0}; refusing destructive cleanup (fail-closed)" -f $StatePath) 'ERROR'
+    exit 10
 }
 
-# ---- 2. Stop only verified sing-box PID from state (never global kill by image/port) ----
-if ($state -and $state.PSObject.Properties.Name -contains 'pid' -and $state.pid) {
-    $ownedPid = 0
-    if ([int]::TryParse("$($state.pid)", [ref]$ownedPid) -and $ownedPid -gt 0 -and $ownedPid -ne $PID) {
-        try {
-            $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
-            if ($proc) {
-                if ($proc.ProcessName -match '^(sing-box|sing_box)$') {
-                    Write-Log ("stopping owned sing-box process PID {0}" -f $ownedPid)
-                    Stop-Process -Id $ownedPid -Force -ErrorAction Stop
-                    Start-Sleep -Milliseconds 800
+$state = $null
+try {
+    $rawState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8
+    if (-not $rawState -or -not $rawState.Trim()) {
+        throw 'state file is empty'
+    }
+    $state = $rawState | ConvertFrom-Json
+} catch {
+    Write-Log ("state file unreadable or corrupt ({0}): {1}" -f $StatePath, $_.Exception.Message) 'ERROR'
+    exit 10
+}
+
+if ($null -eq $state -or -not ($state -is [PSCustomObject])) {
+    Write-Log ("state file top-level JSON must be an object ({0})" -f $StatePath) 'ERROR'
+    exit 10
+}
+
+$stateProps = @($state.PSObject.Properties.Name)
+if (-not ($stateProps -contains 'version') -or -not (Test-StrictPositiveInt $state.version) -or ([int]$state.version -ne 1)) {
+    Write-Log ("state file missing or unsupported version in {0} (expected integer 1)" -f $StatePath) 'ERROR'
+    exit 10
+}
+if (-not ($stateProps -contains 'generation') -or -not (Test-StrictPositiveInt $state.generation)) {
+    Write-Log ("state file has invalid generation in {0}" -f $StatePath) 'ERROR'
+    exit 10
+}
+
+# ---- 2. Stop ONLY verified sing-box PID from state (never global kill by image/port) ----
+if ($stateProps -contains 'pid' -and (Test-StrictPositiveInt $state.pid) -and ([int]$state.pid -ne $PID)) {
+    $ownedPid = [int]$state.pid
+    try {
+        $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
+        if ($proc) {
+            if ($proc.ProcessName -match '^(sing-box|sing_box)$') {
+                Write-Log ("stopping owned sing-box process PID {0}" -f $ownedPid)
+                Stop-Process -Id $ownedPid -Force -ErrorAction Stop
+                Start-Sleep -Milliseconds 500
+                $stillAlive = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
+                if ($stillAlive) {
+                    $msg = "owned sing-box PID {0} is still running after Stop-Process" -f $ownedPid
+                    Write-Log $msg 'ERROR'
+                    $failures.Add($msg)
                 } else {
-                    Write-Log ("recorded PID {0} is now '{1}', not sing-box; skipping termination" -f $ownedPid, $proc.ProcessName) 'WARN'
-                    $ownershipUnverified = $true
+                    Write-Log ("owned sing-box PID {0} confirmed stopped" -f $ownedPid)
                 }
             } else {
-                Write-Log ("owned sing-box PID {0} is no longer running" -f $ownedPid)
-            }
-        } catch {
-            $msg = "failed to stop owned sing-box PID {0}: {1}" -f $ownedPid, $_.Exception.Message
-            Write-Log $msg 'ERROR'
-            $failures.Add($msg)
-        }
-    } else {
-        Write-Log ("invalid PID in state file; skipping process termination") 'WARN'
-        $ownershipUnverified = $true
-    }
-} else {
-    Write-Warning 'Process ownership is not verified; no processes were terminated by image name or port.'
-    Write-Log 'no verified PID in state file; skipping global process/port termination' 'WARN'
-    $ownershipUnverified = $true
-}
-
-# ---- 3. Adapter & route ownership check (never disable/remove unverified Wintun adapters) ----
-if ($state -and $state.PSObject.Properties.Name -contains 'adapter_guid' -and $state.adapter_guid) {
-    $targetGuid = [string]$state.adapter_guid
-    try {
-        $ownedAdapter = Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
-            $_.InterfaceGuid -eq $targetGuid
-        }
-        if ($ownedAdapter) {
-            foreach ($a in $ownedAdapter) {
-                Write-Log ("disabling verified owned adapter: {0} ({1})" -f $a.Name, $a.InterfaceGuid)
-                Disable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop
+                Write-Log ("recorded PID {0} is now '{1}', not sing-box; skipping termination" -f $ownedPid, $proc.ProcessName) 'WARN'
+                $ownershipUnverified = $true
             }
         } else {
-            Write-Log ("verified owned adapter {0} is already absent" -f $targetGuid)
+            Write-Log ("owned sing-box PID {0} has already exited" -f $ownedPid)
         }
     } catch {
-        $msg = "failed to clean verified adapter {0}: {1}" -f $targetGuid, $_.Exception.Message
+        $msg = "failed to stop owned sing-box PID {0}: {1}" -f $ownedPid, $_.Exception.Message
         Write-Log $msg 'ERROR'
         $failures.Add($msg)
     }
 } else {
-    Write-Warning 'Adapter ownership is not verified; no network adapters or routes were modified.'
-    Write-Log 'adapter ownership is not verified; skipping adapter/route modification (read-only diagnostics below)' 'WARN'
+    Write-Warning 'Process ownership is not verified (missing or invalid pid in state); no processes were terminated.'
+    Write-Log 'state file has no valid owned pid; refusing process termination' 'WARN'
     $ownershipUnverified = $true
 }
 
-# ---- 4. DNS check (read-only: never force DHCP without an original DNS snapshot) ----
+# ---- 3. Read-only network diagnostics (adapters, routes, DNS, system proxy are NOT modified) ----
+Write-Log 'adapters, routes, DNS, and system proxy (WinINET / WinHTTP / user env) are NOT modified by this experimental script (read-only diagnostics below)'
+
 try {
     $tunDns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
-        $_.ServerAddresses | Where-Object { $_ -match '^172.19.0.' }
+        $_.ServerAddresses | Where-Object { $_ -match '^172\.19\.0\.' }
     })
     if ($tunDns.Count -gt 0) {
         $aliases = ($tunDns | ForEach-Object { $_.InterfaceAlias }) -join ', '
         Write-Warning ("Interfaces with 172.19.0.x DNS detected ({0}); DNS was NOT modified because no original DNS snapshot exists." -f $aliases)
-        Write-Log ("DNS left unchanged (no original snapshot); interfaces referencing 172.19.0.x: {0}" -f $aliases) 'WARN'
+        Write-Log ("DNS left unchanged (read-only); interfaces referencing 172.19.0.x: {0}" -f $aliases) 'WARN'
     } else {
         Write-Log 'DNS diagnostic: no IPv4 interface points at 172.19.0.x'
     }
@@ -161,11 +189,6 @@ try {
     $failures.Add($msg)
 }
 
-# ---- 5. System proxy notice (never modify unmanaged WinINET/WinHTTP/env proxy) ----
-Write-Log 'system proxy (WinINET / WinHTTP / user environment variables) is not owned by this script and was left unchanged'
-
-# ---- 6. Read-only verification & diagnostics ----
-Write-Log '---- read-only diagnostics ----'
 try {
     $leftSb = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(sing-box|sing_box)$' })
     if ($leftSb.Count -gt 0) {
