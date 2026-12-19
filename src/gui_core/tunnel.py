@@ -8,7 +8,7 @@ import time
 from gui_core.config import (
     AGG_LISTEN_WAIT, AGG_PORT, AGG_SCRIPT, BRIDGE_SCRIPT, CERT_FILE,
     CLIENT_BASE, CLIENT_EXE, CLIENT_LISTEN_WAIT, CONGESTION, DOMAIN,
-    HTTP_PORT, MAX_THREADS, RESOLVER,
+    HTTP_PORT, MAX_THREADS, RESOLVER, validate_local_ports,
 )
 from gui_core.probes import port_listening
 from gui_core.proc import confirmed_exited, popen
@@ -96,19 +96,33 @@ class Tunnel:
             if on_progress:
                 on_progress(stage, msg)
 
+        if isinstance(n, bool) or not isinstance(n, int):
+            try:
+                if isinstance(n, bool):
+                    raise ValueError("隧道数不能为布尔值")
+                n = int(n)
+            except (TypeError, ValueError):
+                return False, "隧道数参数无效"
+        if n < 1 or n > MAX_THREADS:
+            return False, "隧道数 %d 超出允许范围 (1..%d)" % (n, MAX_THREADS)
+        try:
+            validate_local_ports(CLIENT_BASE, n, AGG_PORT, HTTP_PORT)
+        except ValueError as e:
+            return False, "端口配置校验失败: %s" % e
+
         with self._lock:
             if expected_gen is not None and not self.guard.is_current(expected_gen):
                 return False, "操作已跳过（代际已更新）"
 
             self.guard.next_generation()
-            self._stop_locked()
+            if not self._stop_locked():
+                return False, "旧子进程未确认退出；已保留句柄记录，拒绝启动新实例"
 
             if not os.path.exists(CLIENT_EXE):
                 return False, "找不到 slipstream-client.exe"
             if not os.path.exists(CERT_FILE):
                 return False, "找不到 slipstream-cert.pem"
 
-            n = max(1, min(int(n), MAX_THREADS))
             prog("start", "启动 %d 条隧道 (%s)" % (n, self.resolver))
 
             for i in range(n):
@@ -130,19 +144,28 @@ class Tunnel:
             prog("start", "%d 个端口已监听" % len(self.clients))
 
             ports = ",".join(str(p) for p, _ in self.clients)
-            self.agg = popen([sys.executable, AGG_SCRIPT, "--upstreams", ports,
-                              "--listen", str(AGG_PORT), "--quiet"])
+            try:
+                self.agg = popen([sys.executable, AGG_SCRIPT, "--upstreams", ports,
+                                  "--listen", str(AGG_PORT), "--quiet"])
+            except Exception as e:
+                all_stopped = self._stop_locked()
+                suffix = "" if all_stopped else "（部分客户端未确认退出，已保留句柄）"
+                return False, "聚合器启动失败: %s%s" % (e, suffix)
             if not self._wait(AGG_PORT, AGG_LISTEN_WAIT):
-                self._stop_locked()
-                return False, "聚合器端口 %d 没打开" % AGG_PORT
+                all_stopped = self._stop_locked()
+                suffix = "" if all_stopped else "（部分子进程未确认退出，已保留句柄）"
+                return False, "聚合器端口 %d 没打开%s" % (AGG_PORT, suffix)
             prog("start", "聚合器 127.0.0.1:%d" % AGG_PORT)
 
             self.threads = len(self.clients)
 
             if os.path.exists(BRIDGE_SCRIPT):
-                self.bridge = popen([sys.executable, BRIDGE_SCRIPT,
-                                     "--listen", str(HTTP_PORT),
-                                     "--socks", str(AGG_PORT), "--no-stats"])
+                try:
+                    self.bridge = popen([sys.executable, BRIDGE_SCRIPT,
+                                         "--listen", str(HTTP_PORT),
+                                         "--socks", str(AGG_PORT), "--no-stats"])
+                except Exception as e:
+                    self.log("[WARN] HTTP 桥启动失败: %s" % e)
 
             return True, "已启动 %d 条隧道" % self.threads
 

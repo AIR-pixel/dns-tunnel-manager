@@ -4,46 +4,66 @@
 安全原则：
 - 仅在已提权（管理员）进程内管理单一受控生命周期，拒绝从普通权限窗口拉起无法接管的独立提权实例；
 - 仅当正式配置文件 src/singbox-tun-global.json 存在时才允许启动，绝不回退到示例配置；
-- 仅在 sing-box 进程确认存活后写入含 pid 的 .tun_state.json；写状态失败时立即回滚终止进程；
-- 关闭时先终止本实例持有的进程并确认 poll() is not None，关闭完成前不覆盖状态文件中的 pid；
-- 仅当本实例进程确认退出且 stop-tun.ps1 --tun-only 返回 0 后才移除状态文件；
-- 不按 Wintun / sing-tun 名称盲删第三方虚拟网卡，查询失败时返回 (UNKNOWN, UNKNOWN)。
+- 使用跨进程互斥锁（<state_path>.lock）与唯一 UUID instance_id 保护 .tun_state.json，
+  拒绝静默覆盖其他活动实例的状态文件；
+- 启动前先持久化 status="starting"，拉起 sing-box 并确认存活后写入 pid / process_start_time / status="running"；
+  若看门狗拉起失败，显式报告降级告警而非普通完全成功；
+- 关闭时先终止本实例持有的进程并确认 poll() is not None，调用 stop-tun.ps1 传入预期代际与 instance_id，
+  并在后置 self.state() 确认非 UNKNOWN 且非 OWNED 后才在锁内删除状态文件；
+- 统一按 sing-box.exe 与 sing_box.exe 查询，不按 Wintun / sing-tun 名称盲删第三方虚拟网卡。
 """
+from __future__ import annotations
+
 import os
 import sys
 import threading
 import time
+import uuid
 
 from gui_core.config import (
     AGG_PORT, SINGBOX_EXE, STOP_TUN, TUN_CONF, TUN_GUARD_SCRIPT,
 )
 from gui_core.probes import socks_ok
 from gui_core.proc import (
-    Ownership, ResourceState, cleanup_tun_adapter, confirmed_exited, is_admin,
-    pids_by_image_state, popen, run_stop_tun, tun_adapter_state,
+    Ownership, ResourceState, SINGBOX_IMAGES, cleanup_tun_adapter,
+    confirmed_exited, get_process_start_time_iso, is_admin,
+    pids_by_images_state, popen, run_stop_tun, tun_adapter_state,
 )
 from gui_core.tunnel import GenerationGuard
 
 try:
     from tun_guard import STATE as DEFAULT_STATE_PATH
-    from tun_guard import write_tun_generation
+    from tun_guard import (
+        read_tun_state, should_cleanup_for_generation, tun_state_lock,
+        write_tun_generation,
+    )
 except ImportError:
     DEFAULT_STATE_PATH = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "_logs", ".tun_state.json",
     )
 
+    def read_tun_state(_state_path=DEFAULT_STATE_PATH):
+        return None
+
+    def should_cleanup_for_generation(_gen, **_kw):
+        return False
+
+    def tun_state_lock(_state_path=DEFAULT_STATE_PATH, **_kw):
+        raise RuntimeError("tun_guard module is unavailable")
+
     def write_tun_generation(_gen, **_kw):
         raise RuntimeError("tun_guard module is unavailable")
 
 
 class Tun:
-    """TUN 全局模式（单一受控管理员生命周期）。"""
+    """TUN 全局模式（单一受控管理员生命周期，跨进程互斥锁 + instance_id 保护）。"""
 
     def __init__(self, log, state_path=None):
         self.log = log
         self.proc = None
         self.guard = None
+        self.instance_id = None
         self.state_path = state_path or DEFAULT_STATE_PATH
         self.gen_guard = GenerationGuard()
         self._lock = threading.RLock()
@@ -59,6 +79,15 @@ class Tun:
             if not os.path.isfile(p):
                 miss.append(name)
         return miss
+
+    def _remove_state_if_matching(self, gen, inst_id):
+        """调用方已持有 tun_state_lock；仅当状态仍属于 (gen, inst_id) 时删除。"""
+        if should_cleanup_for_generation(gen, state_path=self.state_path, expected_instance_id=inst_id):
+            try:
+                if os.path.isfile(self.state_path):
+                    os.remove(self.state_path)
+            except OSError:
+                pass
 
     def on(self, socks_port=AGG_PORT):
         with self._lock:
@@ -80,46 +109,108 @@ class Tun:
             if not socks_ok(socks_port, timeout=2.0):
                 return False, "隧道未就绪，请先启动隧道"
 
-            self.log("启动 TUN ...")
             try:
-                proc = popen([SINGBOX_EXE, "run", "-c", TUN_CONF])
+                lock_ctx = tun_state_lock(self.state_path, timeout=5.0)
             except Exception as e:
-                return False, "sing-box 启动失败: %s" % e
+                return False, "无法初始化 TUN 跨进程锁: %s" % e
 
-            time.sleep(1.5)
-            if confirmed_exited(proc):
-                return False, "sing-box 立即退出（配置或权限问题）"
-
-            gen = self.gen_guard.next_generation()
             try:
-                write_tun_generation(gen, state_path=self.state_path, pid=proc.pid)
-            except Exception as e:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
+                with lock_ctx:
+                    if os.path.exists(self.state_path):
+                        existing = read_tun_state(self.state_path)
+                        if existing is not None:
+                            return (
+                                False,
+                                "检测到已有活动或未清理的 TUN 状态文件 (instance_id=%s, gen=%s, status=%s)，"
+                                "拒绝覆盖；请先关闭现有实例或手动核查清理。" % (
+                                    existing.get("instance_id"),
+                                    existing.get("generation"),
+                                    existing.get("status"),
+                                ),
+                            )
+                        return (
+                            False,
+                            "检测到损坏或无法识别的 TUN 状态文件 (%s)，拒绝覆盖；请先手动核查清理。" % self.state_path,
+                        )
+
+                    gen = self.gen_guard.next_generation()
+                    inst_id = str(uuid.uuid4())
                     try:
-                        proc.kill()
-                        proc.wait(timeout=1)
-                    except Exception:
-                        pass
-                if not confirmed_exited(proc):
-                    self.proc = proc
-                    return False, "无法写入 TUN 状态文件且未能确认终止 sing-box，已保留进程句柄: %s" % e
-                return False, "无法写入 TUN 状态文件，已中止启动并终止 sing-box: %s" % e
+                        write_tun_generation(
+                            gen,
+                            state_path=self.state_path,
+                            instance_id=inst_id,
+                            status="starting",
+                            exe_path=SINGBOX_EXE,
+                        )
+                    except Exception as e:
+                        return False, "无法写入 TUN 初始状态文件，已中止启动: %s" % e
 
-            self.proc = proc
+                    self.log("启动 TUN ...")
+                    try:
+                        proc = popen([SINGBOX_EXE, "run", "-c", TUN_CONF])
+                    except Exception as e:
+                        self._remove_state_if_matching(gen, inst_id)
+                        return False, "sing-box 启动失败: %s" % e
+
+                    time.sleep(1.5)
+                    if confirmed_exited(proc):
+                        self._remove_state_if_matching(gen, inst_id)
+                        return False, "sing-box 立即退出（配置或权限问题）"
+
+                    start_iso = get_process_start_time_iso(proc.pid)
+                    try:
+                        write_tun_generation(
+                            gen,
+                            state_path=self.state_path,
+                            pid=proc.pid,
+                            instance_id=inst_id,
+                            status="running",
+                            process_start_time=start_iso,
+                            exe_path=SINGBOX_EXE,
+                        )
+                    except Exception as e:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1)
+                            except Exception:
+                                pass
+                        if not confirmed_exited(proc):
+                            self.proc = proc
+                            self.instance_id = inst_id
+                            return False, "无法更新 TUN 运行状态文件且未能确认终止 sing-box，已保留进程句柄: %s" % e
+                        self._remove_state_if_matching(gen, inst_id)
+                        return False, "无法更新 TUN 运行状态文件，已中止启动并终止 sing-box: %s" % e
+
+                    self.proc = proc
+                    self.instance_id = inst_id
+            except TimeoutError as e:
+                return False, "等待 TUN 跨进程锁超时，已中止启动: %s" % e
+
+            # 释放跨进程锁后再启动看门狗，避免子进程竞争同一把锁
+            guard_ok = True
             try:
                 self.guard = popen([
                     sys.executable, TUN_GUARD_SCRIPT,
                     "--parent", str(self.proc.pid),
                     "--generation", str(gen),
+                    "--instance-id", inst_id,
                     "--state-file", self.state_path,
                 ])
             except Exception as e:
+                guard_ok = False
                 self.log("[WARN] 看门狗启动失败: %s" % e)
 
-            self.log("TUN 已启动 (PID %d, gen=%d)" % (self.proc.pid, gen))
+            if not guard_ok:
+                msg = "TUN 已启动（警告：看门狗启动失败，退出时请手动确认清理）"
+                self.log("[WARN] %s (PID %d, gen=%d, inst=%s)" % (msg, self.proc.pid, gen, inst_id))
+                return True, msg
+
+            self.log("TUN 已启动 (PID %d, gen=%d, inst=%s)" % (self.proc.pid, gen, inst_id))
             return True, "TUN 已启动"
 
     def state(self):
@@ -127,7 +218,7 @@ class Tun:
         with self._lock:
             if self.proc is not None and not confirmed_exited(self.proc):
                 return ResourceState.PRESENT, Ownership.OWNED
-        proc_state, _ = pids_by_image_state("sing-box.exe", timeout=5)
+        proc_state, _ = pids_by_images_state(SINGBOX_IMAGES, timeout=5)
         if proc_state == ResourceState.PRESENT:
             return ResourceState.PRESENT, Ownership.FOREIGN
         if proc_state == ResourceState.ABSENT:
@@ -135,14 +226,14 @@ class Tun:
         return ResourceState.UNKNOWN, Ownership.UNKNOWN
 
     def singbox_pids_state(self):
-        """查询 sing-box.exe 状态，返回 (ResourceState, pids)。"""
+        """查询 sing-box.exe / sing_box.exe 状态，返回 (ResourceState, pids)。"""
         with self._lock:
             if self.proc is not None and not confirmed_exited(self.proc):
                 return ResourceState.PRESENT, [self.proc.pid]
-        return pids_by_image_state("sing-box.exe", timeout=5)
+        return pids_by_images_state(SINGBOX_IMAGES, timeout=5)
 
     def singbox_pids(self):
-        """只读返回检测到的 sing-box.exe PID 列表（查询失败返回空列表）。"""
+        """只读返回检测到的 sing-box PID 列表（查询失败返回空列表）。"""
         st, pids = self.singbox_pids_state()
         return pids if st == ResourceState.PRESENT else []
 
@@ -165,8 +256,14 @@ class Tun:
         return self.tun_adapter_state() == ResourceState.PRESENT
 
     def cleanup_adapter(self):
-        """通过 stop-tun.ps1 --tun-only 执行受控清理，不再盲删未知网卡。"""
-        return cleanup_tun_adapter(stop_tun=STOP_TUN, timeout=25, state_path=self.state_path)
+        """通过 stop-tun.ps1 --tun-only 执行受控清理，传入预期代际与 instance_id。"""
+        return cleanup_tun_adapter(
+            stop_tun=STOP_TUN,
+            timeout=25,
+            state_path=self.state_path,
+            expected_gen=self.generation if self.generation > 0 else None,
+            expected_instance_id=self.instance_id,
+        )
 
     def off_elevated(self):
         """关闭本实例持有的 TUN，并运行受控的 stop-tun.ps1 --tun-only 校验。
@@ -174,7 +271,9 @@ class Tun:
         契约：
         - 绝不在清理完成前用无 pid 的状态覆盖 .tun_state.json；
         - 仅当 self.proc 确认退出（poll() is not None）后才清空 self.proc；
-        - 仅当 stop-tun.ps1 返回 0 且状态文件成功移除后才返回 True。
+        - 传入 -ExpectedGeneration 与 -ExpectedInstanceId 给 stop-tun.ps1；
+        - 仅当 stop-tun.ps1 返回 0 且后置 self.state() 确认非 UNKNOWN / OWNED 后，
+          才重新加锁核验匹配并删除状态文件。
         """
         with self._lock:
             if not is_admin():
@@ -195,6 +294,29 @@ class Tun:
                     return False, "检测到非本实例启动的 sing-box 进程，未持有归属记录，已保持原状"
                 return False, "无法确认系统 TUN 状态，请手动检查网络适配器与进程"
 
+            exp_gen = self.generation if self.generation > 0 else None
+            exp_inst = self.instance_id
+            if state_exists:
+                try:
+                    with tun_state_lock(self.state_path, timeout=5.0):
+                        st_disk = read_tun_state(self.state_path)
+                        if st_disk is None:
+                            return False, "TUN 状态文件损坏或格式不受支持，已保留状态文件并拒绝自动清理"
+                        if exp_gen is None or exp_inst is None:
+                            # 允许重启后的管理员会话显式接管并校验磁盘有效状态
+                            exp_gen = st_disk["generation"]
+                            exp_inst = st_disk["instance_id"]
+                        elif st_disk["generation"] != exp_gen or st_disk["instance_id"] != exp_inst:
+                            return (
+                                False,
+                                "TUN 状态文件归属已变更（磁盘 gen=%s/inst=%s，本实例 gen=%s/inst=%s），"
+                                "拒绝跨实例清理" % (
+                                    st_disk["generation"], st_disk["instance_id"], exp_gen, exp_inst
+                                ),
+                            )
+                except TimeoutError as e:
+                    return False, "等待 TUN 跨进程锁超时，已保留状态文件: %s" % e
+
             if had_owned:
                 self.log("关闭本实例 TUN 进程 (PID %d) ..." % self.proc.pid)
                 try:
@@ -211,24 +333,43 @@ class Tun:
                 self.proc = None
 
             if state_exists:
-                script_ok = self._cleanup_routes(elevated=False)
+                script_ok = self._cleanup_routes(
+                    elevated=False,
+                    expected_gen=exp_gen,
+                    expected_instance_id=exp_inst,
+                )
                 if not script_ok:
                     return (
                         False,
                         "stop-tun.ps1 未成功完成，已保留状态文件，请查看 src\\.stop-tun.log",
                     )
-                try:
-                    if os.path.isfile(self.state_path):
-                        os.remove(self.state_path)
-                except OSError as e:
-                    return False, "TUN 已停止但删除状态文件失败: %s" % e
 
-            # 仅在确认关闭并清理状态后推进内存代际
-            self.gen_guard.next_generation()
-
+            # 关键：后置状态确认必须在删除 .tun_state.json 之前完成！
             presence, ownership = self.state()
             if presence == ResourceState.UNKNOWN:
-                return False, "关闭后无法确认系统 TUN 状态，请手动检查网络适配器与进程"
+                return False, "关闭后无法确认系统 TUN 状态，已保留状态文件，请手动检查网络适配器与进程"
+            if presence == ResourceState.PRESENT and ownership == Ownership.OWNED:
+                return False, "关闭后本实例 TUN 进程仍在运行，已保留状态文件"
+
+            if state_exists:
+                try:
+                    with tun_state_lock(self.state_path, timeout=5.0):
+                        if not should_cleanup_for_generation(
+                            exp_gen, state_path=self.state_path, expected_instance_id=exp_inst
+                        ):
+                            return False, "关闭期间 TUN 状态文件发生并发变更，未删除状态文件"
+                        try:
+                            if os.path.isfile(self.state_path):
+                                os.remove(self.state_path)
+                        except OSError as e:
+                            return False, "TUN 已停止但删除状态文件失败: %s" % e
+                except TimeoutError as e:
+                    return False, "删除 TUN 状态文件时等待跨进程锁超时: %s" % e
+
+            # 仅在确认关闭、后置状态验证通过并清理状态后推进内存代际
+            self.instance_id = None
+            self.gen_guard.next_generation()
+
             if presence == ResourceState.PRESENT and ownership == Ownership.FOREIGN:
                 return True, "本实例 TUN 已关闭（注意：检测到其他未登记的 sing-box 进程，已保持原状）"
             return True, "TUN 已关闭"
@@ -236,9 +377,11 @@ class Tun:
     def off(self):
         return self.off_elevated()
 
-    def _cleanup_routes(self, elevated=False):
+    def _cleanup_routes(self, elevated=False, expected_gen=None, expected_instance_id=None):
         return run_stop_tun(
             elevated_runas=None,
             timeout=20,
             state_path=self.state_path,
+            expected_gen=expected_gen,
+            expected_instance_id=expected_instance_id,
         )

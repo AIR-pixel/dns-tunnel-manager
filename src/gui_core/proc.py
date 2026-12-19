@@ -143,6 +143,52 @@ def pids_by_image_state(image_name, timeout=6):
     return state, pids
 
 
+SINGBOX_IMAGES = ("sing-box.exe", "sing_box.exe")
+
+
+def pids_by_images_state(image_names, timeout=6):
+    """按多个映像名查询 PID（三态）：任一查询返回 UNKNOWN 时整体返回 UNKNOWN。"""
+    if not IS_WIN:
+        return ResourceState.UNKNOWN, []
+    found = []
+    seen = set()
+    for name in image_names:
+        st, pids = pids_by_image_state(name, timeout=timeout)
+        if st == ResourceState.UNKNOWN:
+            return ResourceState.UNKNOWN, []
+        for p in pids:
+            if p not in seen:
+                seen.add(p)
+                found.append(p)
+    return (ResourceState.PRESENT, found) if found else (ResourceState.ABSENT, [])
+
+
+def get_process_start_time_iso(pid, timeout=5):
+    """在 Windows 上查询指定 PID 的进程启动时间（UTC ISO-8601）；失败或非 Windows 返回 None。"""
+    if not IS_WIN or isinstance(pid, bool):
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0:
+        return None
+    ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        "(Get-Process -Id %d).StartTime.ToUniversalTime().ToString('o')" % pid_int
+    )
+    try:
+        res = run_hidden(
+            ["powershell", "-NoProfile", "-Command", ps],
+            timeout=timeout, text=True)
+        if res.returncode != 0:
+            return None
+        out = (res.stdout or "").strip()
+        return out if out else None
+    except Exception:
+        return None
+
+
 def pids_by_image(image_name, timeout=6):
     """按映像名找 PID。非 Windows 或 tasklist 失败时返回空列表。"""
     state, pids = pids_by_image_state(image_name, timeout=timeout)
@@ -362,30 +408,42 @@ def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None,
     return killed
 
 
-def tun_adapter_cleanup_ps(stop_tun=None, state_path=None):
+def tun_adapter_cleanup_ps(stop_tun=None, state_path=None, expected_gen=None, expected_instance_id=None):
     """生成 TUN 清理/诊断的 PowerShell 命令片段。
 
     安全约束：
     - 绝不按全局进程名强杀未知 sing-box；
     - 绝不按 sing-tun / wintun 名称或描述自动禁用或删除网卡；
     - 绝不调用非标准 cmdlet Remove-NetAdapter；
-    - 提供 stop_tun 路径时委托给 stop-tun.ps1 --tun-only（由脚本检查状态与归属）。
+    - 提供 stop_tun 路径时委托给 stop-tun.ps1 --tun-only（传入预期代际与 instance_id）。
     """
     if stop_tun:
         quoted = stop_tun.replace("'", "''")
+        parts = ["& '%s'" % quoted]
         if state_path:
             qstate = os.path.abspath(state_path).replace("'", "''")
-            return "& '%s' -StatePath '%s' --tun-only; exit $LASTEXITCODE" % (quoted, qstate)
-        return "& '%s' --tun-only; exit $LASTEXITCODE" % quoted
+            parts.append("-StatePath '%s'" % qstate)
+        if expected_gen is not None and type(expected_gen) is int and expected_gen > 0:
+            parts.append("-ExpectedGeneration %d" % expected_gen)
+        if expected_instance_id:
+            qinst = str(expected_instance_id).replace("'", "''")
+            parts.append("-ExpectedInstanceId '%s'" % qinst)
+        parts.append("--tun-only; exit $LASTEXITCODE")
+        return " ".join(parts)
     return (
         "Write-Warning 'Adapter ownership is not verified; "
         "no network adapters were modified.'; exit 3"
     )
 
 
-def cleanup_tun_adapter(stop_tun=None, timeout=25, state_path=None):
+def cleanup_tun_adapter(stop_tun=None, timeout=25, state_path=None, expected_gen=None, expected_instance_id=None):
     """执行受控的 TUN 清理脚本。仅当退出码为 0 时返回 True。"""
-    ps = tun_adapter_cleanup_ps(stop_tun, state_path=state_path)
+    ps = tun_adapter_cleanup_ps(
+        stop_tun,
+        state_path=state_path,
+        expected_gen=expected_gen,
+        expected_instance_id=expected_instance_id,
+    )
     try:
         res = run_hidden(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -396,7 +454,7 @@ def cleanup_tun_adapter(stop_tun=None, timeout=25, state_path=None):
         return False
 
 
-def run_stop_tun(elevated_runas=None, timeout=20, state_path=None):
+def run_stop_tun(elevated_runas=None, timeout=20, state_path=None, expected_gen=None, expected_instance_id=None):
     """调用 stop-tun.ps1 --tun-only。仅在返回码为 0 时返回 True。"""
     if not os.path.exists(STOP_TUN):
         return False
@@ -404,6 +462,10 @@ def run_stop_tun(elevated_runas=None, timeout=20, state_path=None):
            "-File", STOP_TUN]
     if state_path:
         cmd.extend(["-StatePath", os.path.abspath(state_path)])
+    if expected_gen is not None and type(expected_gen) is int and expected_gen > 0:
+        cmd.extend(["-ExpectedGeneration", str(expected_gen)])
+    if expected_instance_id:
+        cmd.extend(["-ExpectedInstanceId", str(expected_instance_id)])
     cmd.append("--tun-only")
     try:
         if elevated_runas:

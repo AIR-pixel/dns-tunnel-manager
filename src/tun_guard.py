@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-tun_guard.py -- TUN 全局模式的看门狗与清理（含代际防误杀，fail-closed）
+tun_guard.py -- TUN 全局模式的看门狗与清理（跨进程锁 + 代际 + instance_id 校验，fail-closed）
 
 安全原则：
-  1. 状态文件缺失、损坏、格式无效、version 不匹配或代际号非法时，默认拒绝执行清理（fail-closed）。
-  2. 仅当 --generation 为严格正整数且与状态文件中记录的代际号一致时，
-     才允许调用 stop-tun.ps1 --tun-only（并显式传入相同的 -StatePath）。
-  3. 清理回调必须显式返回 True（None/0/False 均视为失败）；仅当清理成功且状态文件成功删除时返回 True。
+  1. 跨进程共享 <state_path>.lock 互斥锁，所有状态读写、删除与 stop-tun.ps1 均受锁保护。
+  2. 状态文件缺失、损坏、格式无效、version 不匹配、缺少合法 instance_id 或代际号非法时，
+     默认拒绝执行清理（fail-closed）。
+  3. 仅当 --generation 为严格正整数、--instance-id 非空且两者均与状态文件一致时，
+     才允许调用 stop-tun.ps1 -StatePath ... -ExpectedGeneration ... -ExpectedInstanceId ... --tun-only。
+  4. pid_alive() 返回三态（True / False / None=UNKNOWN）；查询未知时绝不触发破坏性清理。
+  5. 清理回调必须显式返回 bool True 或 CleanupResult.SUCCESS / NOTHING_OWNED
+     （绝不接受普通字符串、None、0、False）；仅当清理成功且在锁内再次核验匹配并成功删除状态文件时返回 True。
 
 用法：
-    python tun_guard.py --parent 1234 --generation 1
-    python tun_guard.py --watch-name sing-box --generation 1
+    python tun_guard.py --parent 1234 --generation 1 --instance-id <uuid>
 """
+from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -22,8 +27,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from ctypes import wintypes
 from enum import Enum
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -42,21 +49,21 @@ except ImportError:
     import threading
 
     class GenerationGuard:
-        def __init__(self, initial=0):
+        def __init__(self, initial: int = 0) -> None:
             self._lock = threading.Lock()
             self._gen = int(initial)
 
         @property
-        def current(self):
+        def current(self) -> int:
             with self._lock:
                 return self._gen
 
-        def next_generation(self):
+        def next_generation(self) -> int:
             with self._lock:
                 self._gen += 1
                 return self._gen
 
-        def is_current(self, gen):
+        def is_current(self, gen: int) -> bool:
             with self._lock:
                 return int(gen) == self._gen
 
@@ -73,7 +80,8 @@ class CleanupResult(str, Enum):
 STATE = os.path.join(HERE, "_logs", ".tun_state.json")
 LOG = os.path.join(HERE, "_logs", "tun_guard.log")
 IS_WIN = os.name == "nt"
-STATE_VERSION = 1
+STATE_VERSION = 2
+VALID_STATE_STATUSES = ("starting", "running")
 
 if IS_WIN:
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -84,7 +92,7 @@ if IS_WIN:
     _k32.WaitForSingleObject.restype = wintypes.DWORD
 
 
-def log(msg):
+def log(msg: str) -> None:
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
@@ -93,24 +101,101 @@ def log(msg):
         pass
 
 
-def _parse_positive_int(val):
+def _parse_positive_int(val: Any) -> Optional[int]:
     """严格正整数检查：拒绝 bool、float、str 与 <= 0。"""
     if type(val) is int and val > 0:
         return val
     return None
 
 
-def write_tun_generation(gen, state_path=STATE, pid=None):
-    """原子写入当前 TUN 状态与代际号，供跨进程看门狗与清理脚本核对。
+def _parse_nonempty_str(val: Any) -> Optional[str]:
+    if type(val) is str:
+        s = val.strip()
+        if s:
+            return s
+    return None
+
+
+def state_lock_path(state_path: str = STATE) -> str:
+    return os.path.abspath(state_path) + ".lock"
+
+
+@contextmanager
+def tun_state_lock(state_path: str = STATE, timeout: float = 10.0) -> Iterator[str]:
+    """基于 O_CREAT|O_EXCL 的跨进程互斥锁（与 stop-tun.ps1 共用 <state_path>.lock）。"""
+    lock_path = state_lock_path(state_path)
+    parent = os.path.dirname(lock_path)
+    os.makedirs(parent, exist_ok=True)
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    fd = None
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Unable to acquire TUN state lock within %.1fs: %s" % (timeout, lock_path)
+                )
+            time.sleep(0.05)
+    try:
+        try:
+            payload = ("pid=%d;at=%.3f\n" % (os.getpid(), time.time())).encode("utf-8")
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+            fd = None
+        yield lock_path
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def write_tun_generation(
+    gen: int,
+    state_path: str = STATE,
+    pid: Optional[int] = None,
+    instance_id: Optional[str] = None,
+    status: Optional[str] = None,
+    process_start_time: Optional[str] = None,
+    exe_path: Optional[str] = None,
+) -> str:
+    """原子写入当前 TUN 状态、代际号与 instance_id，供跨进程看门狗与清理脚本核对。
 
     写入失败或参数非法时向上抛出 OSError/ValueError，绝不静默吞错。
+    返回写入的 instance_id。
     """
     gen_int = _parse_positive_int(gen)
     if gen_int is None:
         raise ValueError("generation must be a positive integer")
-    body = {
+
+    if instance_id is None:
+        inst = str(uuid.uuid4())
+    else:
+        inst = _parse_nonempty_str(instance_id)
+        if inst is None:
+            raise ValueError("instance_id must be a non-empty string")
+
+    if status is None:
+        st = "running" if pid is not None else "starting"
+    else:
+        if status not in VALID_STATE_STATUSES:
+            raise ValueError("status must be one of %r" % (VALID_STATE_STATUSES,))
+        st = status
+
+    body: Dict[str, Any] = {
         "version": STATE_VERSION,
         "generation": gen_int,
+        "instance_id": inst,
+        "status": st,
         "updated_at": time.time(),
     }
     if pid is not None:
@@ -118,10 +203,23 @@ def write_tun_generation(gen, state_path=STATE, pid=None):
         if pid_int is None:
             raise ValueError("pid must be a positive integer")
         body["pid"] = pid_int
+    elif st == "running":
+        raise ValueError("pid is required when status is 'running'")
+
+    if process_start_time is not None:
+        pst = _parse_nonempty_str(process_start_time)
+        if pst is None:
+            raise ValueError("process_start_time must be a non-empty string")
+        body["process_start_time"] = pst
+    if exe_path is not None:
+        ep = _parse_nonempty_str(exe_path)
+        if ep is None:
+            raise ValueError("exe_path must be a non-empty string")
+        body["exe_path"] = os.path.normpath(ep)
 
     parent = os.path.dirname(os.path.abspath(state_path))
     os.makedirs(parent, exist_ok=True)
-    payload = json.dumps(body, ensure_ascii=False)
+    payload = json.dumps(body, ensure_ascii=False, allow_nan=False)
     fd, tmp_path = tempfile.mkstemp(prefix=".tun_state_", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -133,9 +231,10 @@ def write_tun_generation(gen, state_path=STATE, pid=None):
                 os.remove(tmp_path)
             except OSError:
                 pass
+    return inst
 
 
-def read_tun_state(state_path=STATE):
+def read_tun_state(state_path: str = STATE) -> Optional[Dict[str, Any]]:
     """读取并严格校验完整 TUN 状态字典；缺失、损坏、version 不匹配或字段非法时返回 None。"""
     if not state_path or not os.path.isfile(state_path):
         return None
@@ -152,13 +251,26 @@ def read_tun_state(state_path=STATE):
     gen = _parse_positive_int(data.get("generation"))
     if gen is None:
         return None
+    if _parse_nonempty_str(data.get("instance_id")) is None:
+        return None
+    st = data.get("status")
+    if st not in VALID_STATE_STATUSES:
+        return None
     if "pid" in data and data["pid"] is not None:
         if _parse_positive_int(data["pid"]) is None:
+            return None
+    elif st == "running":
+        return None
+    if "process_start_time" in data and data["process_start_time"] is not None:
+        if _parse_nonempty_str(data["process_start_time"]) is None:
+            return None
+    if "exe_path" in data and data["exe_path"] is not None:
+        if _parse_nonempty_str(data["exe_path"]) is None:
             return None
     return data
 
 
-def read_tun_generation(state_path=STATE):
+def read_tun_generation(state_path: str = STATE) -> Optional[int]:
     """读取当前 TUN 代际号；状态文件缺失、损坏或非法时返回 None。"""
     data = read_tun_state(state_path)
     if not data:
@@ -166,38 +278,68 @@ def read_tun_generation(state_path=STATE):
     return data["generation"]
 
 
-def should_cleanup_for_generation(expected_gen, state_path=STATE):
-    """判断代际 expected_gen 的看门狗是否有权执行清理（严格 fail-closed）。
+def should_cleanup_for_generation(
+    expected_gen: int,
+    state_path: str = STATE,
+    expected_instance_id: Optional[str] = None,
+) -> bool:
+    """判断代际 expected_gen（及可选 expected_instance_id）是否有权执行清理（严格 fail-closed）。
 
     - expected_gen 非法（非严格正整数）：拒绝清理（返回 False）。
     - 状态文件不存在、损坏、version 不匹配或不可读：拒绝清理（返回 False）。
     - 状态文件记录的代际号 != expected_gen：说明已有新代际接管，拒绝清理。
+    - 若传入 expected_instance_id，则必须严格等于状态文件记录的 instance_id。
     """
     expected = _parse_positive_int(expected_gen)
     if expected is None:
         return False
-    current = read_tun_generation(state_path)
-    if current is None:
+    data = read_tun_state(state_path)
+    if not data:
         return False
-    return current == expected
+    if data["generation"] != expected:
+        return False
+    if expected_instance_id is not None:
+        want_inst = _parse_nonempty_str(expected_instance_id)
+        if want_inst is None or data["instance_id"] != want_inst:
+            return False
+    return True
 
 
-def pid_alive(pid):
-    if not pid or not IS_WIN:
+def pid_alive(pid: int) -> Optional[bool]:
+    """三态 PID 存活查询：
+    - True:  明确存活；
+    - False: 明确不存在或已退出；
+    - None:  UNKNOWN（非 Windows、权限不足 ERROR_ACCESS_DENIED 或系统调用异常）。
+             调用方收到 None 时绝不可触发破坏性清理！
+    """
+    if _parse_positive_int(pid) is None:
         return False
+    if not IS_WIN:
+        return None
     try:
+        ctypes.set_last_error(0)
         h = _k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))
         if not h:
-            return False
+            err = ctypes.get_last_error()
+            # ERROR_INVALID_PARAMETER (87) 表示目标 PID 不存在；
+            # ERROR_ACCESS_DENIED (5) 或其他错误均返回 None (UNKNOWN)。
+            if err == 87:
+                return False
+            return None
         try:
-            return _k32.WaitForSingleObject(h, 0) != 0
+            rc = _k32.WaitForSingleObject(h, 0)
+            if rc == 0:          # WAIT_OBJECT_0 -> exited
+                return False
+            if rc == 0x00000102:  # WAIT_TIMEOUT -> still alive
+                return True
+            return None
         finally:
             _k32.CloseHandle(h)
     except Exception:
-        return False
+        return None
 
 
-def find_singbox_pids():
+def find_singbox_pids() -> Optional[List[int]]:
     """Return PIDs of sing-box / sing_box processes, or None on query error."""
     if not IS_WIN:
         return None
@@ -216,21 +358,35 @@ def find_singbox_pids():
         return None
 
 
-def is_admin():
+def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
 
-def cleanup_with_result(state_path=STATE):
-    """调用 stop-tun.ps1 --tun-only 执行受控清理，返回 CleanupResult。"""
+def cleanup_with_result(
+    state_path: str = STATE,
+    expected_gen: Optional[int] = None,
+    expected_instance_id: Optional[str] = None,
+) -> CleanupResult:
+    """调用 stop-tun.ps1 --tun-only 执行受控清理，传入预期代际与 instance_id，返回 CleanupResult。"""
     if not os.path.exists(STOP_PS1):
         log("stop-tun.ps1 not found")
         return CleanupResult.STATE_UNAVAILABLE
+    gen_int = _parse_positive_int(expected_gen)
+    inst_str = _parse_nonempty_str(expected_instance_id)
+    if gen_int is None or inst_str is None:
+        log("cleanup_with_result requires valid expected_gen and expected_instance_id")
+        return CleanupResult.OWNERSHIP_UNKNOWN
+
     cmd = [
         "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-        "-File", STOP_PS1, "-StatePath", os.path.abspath(state_path), "--tun-only",
+        "-File", STOP_PS1,
+        "-StatePath", os.path.abspath(state_path),
+        "-ExpectedGeneration", str(gen_int),
+        "-ExpectedInstanceId", inst_str,
+        "--tun-only",
     ]
     try:
         r = subprocess.run(
@@ -252,37 +408,114 @@ def cleanup_with_result(state_path=STATE):
         return CleanupResult.PARTIAL_FAILURE
 
 
-def cleanup(state_path=STATE):
+def cleanup(
+    state_path: str = STATE,
+    expected_gen: Optional[int] = None,
+    expected_instance_id: Optional[str] = None,
+) -> bool:
     """调用 stop-tun.ps1 --tun-only 执行受控清理，仅退出码为 0 时返回 True。"""
-    return cleanup_with_result(state_path=state_path) == CleanupResult.SUCCESS
+    return cleanup_with_result(
+        state_path=state_path,
+        expected_gen=expected_gen,
+        expected_instance_id=expected_instance_id,
+    ) is CleanupResult.SUCCESS
 
 
-def guarded_cleanup(expected_gen, state_path=STATE, cleanup_fn=None):
-    """带代际校验的清理入口（fail-closed）：
-    仅当代际严格匹配时执行 cleanup_fn；
-    仅当 cleanup_fn 显式返回 True（或 CleanupResult.SUCCESS / NOTHING_OWNED）
-    且状态文件删除成功时返回 True。
+def _is_confirmed_cleanup_success(res: Any) -> bool:
+    """严格判定清理结果：仅接受 bool True 或 CleanupResult.SUCCESS / NOTHING_OWNED。
+
+    显式排除普通字符串（如 "success"）、整数 1、None、False。
     """
-    if not should_cleanup_for_generation(expected_gen, state_path=state_path):
-        log("skip cleanup (fail-closed): expected={} current={}".format(
-            expected_gen, read_tun_generation(state_path)))
+    if type(res) is bool:
+        return res is True
+    if isinstance(res, CleanupResult):
+        return res in (CleanupResult.SUCCESS, CleanupResult.NOTHING_OWNED)
+    return False
+
+
+def guarded_cleanup(
+    expected_gen: int,
+    state_path: str = STATE,
+    cleanup_fn: Optional[Callable[[], Union[bool, CleanupResult, Any]]] = None,
+    expected_instance_id: Optional[str] = None,
+    lock_timeout: float = 10.0,
+) -> bool:
+    """带跨进程锁 + 代际 + instance_id 校验的清理入口（fail-closed）：
+    1. 在跨进程锁内读取并校验状态文件（generation 与 instance_id）。
+    2. 释放锁后调用 cleanup_fn（避免与 stop-tun.ps1 子进程持同一把锁死锁）。
+    3. 仅当 cleanup_fn 显式返回 True 或 CleanupResult.SUCCESS / NOTHING_OWNED 时继续。
+    4. 重新获取跨进程锁，二次核验状态文件仍匹配同一 generation 与 instance_id；
+       若状态已变更（被新实例接管或已消失）则返回 False，绝不静默返回 True；
+       仅当成功删除状态文件后返回 True。
+    """
+    try:
+        with tun_state_lock(state_path, timeout=lock_timeout):
+            if not should_cleanup_for_generation(
+                expected_gen, state_path=state_path, expected_instance_id=expected_instance_id
+            ):
+                log("skip cleanup (fail-closed): expected_gen={} expected_inst={} current={}".format(
+                    expected_gen, expected_instance_id, read_tun_state(state_path)))
+                return False
+            snap = read_tun_state(state_path)
+            assert snap is not None
+            matched_instance_id = snap["instance_id"]
+    except TimeoutError as e:
+        log("lock timeout before cleanup: {}".format(e))
         return False
-    fn = cleanup_fn if cleanup_fn is not None else (lambda: cleanup(state_path=state_path))
-    res = fn()
-    succeeded = (res is True) or (res in (CleanupResult.SUCCESS, CleanupResult.NOTHING_OWNED))
-    if not succeeded:
+
+    if cleanup_fn is not None:
+        res = cleanup_fn()
+    else:
+        res = cleanup_with_result(
+            state_path=state_path,
+            expected_gen=expected_gen,
+            expected_instance_id=expected_instance_id if expected_instance_id is not None else matched_instance_id,
+        )
+
+    if not _is_confirmed_cleanup_success(res):
         log("cleanup did not confirm success (res={!r}); preserving state file {}".format(res, state_path))
         return False
-    if should_cleanup_for_generation(expected_gen, state_path=state_path):
-        try:
-            os.remove(state_path)
-        except OSError as e:
-            log("failed to remove state file {}: {}".format(state_path, e))
+
+    try:
+        with tun_state_lock(state_path, timeout=lock_timeout):
+            if not should_cleanup_for_generation(
+                expected_gen, state_path=state_path, expected_instance_id=matched_instance_id
+            ):
+                log("state changed concurrently during cleanup; refusing to delete and returning False")
+                return False
+            try:
+                os.remove(state_path)
+            except OSError as e:
+                log("failed to remove state file {}: {}".format(state_path, e))
+                return False
+            return True
+    except TimeoutError as e:
+        log("lock timeout after cleanup while removing state: {}".format(e))
+        return False
+
+
+def watch_parent_until_exit(
+    parent_pid: int,
+    poll_interval: float = 2.0,
+    pid_alive_fn: Optional[Callable[[int], Optional[bool]]] = None,
+) -> Optional[bool]:
+    """轮询父进程存活状态，返回：
+    - False: 明确确认已退出，允许进入 guarded_cleanup；
+    - None:  查询返回 UNKNOWN，严禁触发破坏性清理。
+    """
+    checker = pid_alive_fn or pid_alive
+    while True:
+        alive = checker(parent_pid)
+        if alive is True:
+            time.sleep(poll_interval)
+            continue
+        if alive is False:
             return False
-    return True
+        # UNKNOWN (None) -> abort without cleanup
+        return None
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parent", type=int, default=0)
     ap.add_argument("--watch-name", default="",
@@ -291,24 +524,32 @@ def main():
                     help="seconds to wait for watched process to appear")
     ap.add_argument("--generation", type=int, default=0,
                     help="launch generation token (must be > 0); stale/missing state skips cleanup")
+    ap.add_argument("--instance-id", default="",
+                    help="unique instance UUID recorded in .tun_state.json")
     ap.add_argument("--state-file", default=STATE,
                     help="path to generation state file")
     args = ap.parse_args()
 
-    log("guard start parent={} watch={} gen={} admin={}".format(
-        args.parent, args.watch_name, args.generation, is_admin()))
+    log("guard start parent={} watch={} gen={} inst={} admin={}".format(
+        args.parent, args.watch_name, args.generation, args.instance_id, is_admin()))
 
     if _parse_positive_int(args.generation) is None:
         log("invalid or missing --generation; refusing to arm watchdog")
         return 1
+    inst_id = _parse_nonempty_str(args.instance_id)
+    if inst_id is None:
+        log("invalid or missing --instance-id; refusing to arm watchdog")
+        return 1
 
     if args.parent:
-        while pid_alive(args.parent):
-            time.sleep(2)
-        log("parent {} gone".format(args.parent))
+        outcome = watch_parent_until_exit(args.parent, poll_interval=2.0)
+        if outcome is None:
+            log("parent {} status UNKNOWN; aborting watchdog without destructive cleanup".format(args.parent))
+            return 3
+        log("parent {} confirmed exited".format(args.parent))
     elif args.watch_name:
         deadline = time.time() + args.wait_start
-        pids = []
+        pids: List[int] = []
         while time.time() < deadline:
             found = find_singbox_pids()
             if found:
@@ -321,14 +562,22 @@ def main():
         log("watching sing-box pids {}".format(pids))
         while True:
             time.sleep(2)
-            if not any(pid_alive(p) for p in pids):
+            statuses = [pid_alive(p) for p in pids]
+            if any(s is None for s in statuses):
+                log("watched pid status UNKNOWN; aborting watchdog without destructive cleanup")
+                return 3
+            if not any(s is True for s in statuses):
                 break
         log("sing-box exited")
     else:
         log("no --parent or --watch-name given")
         return 1
 
-    ok = guarded_cleanup(args.generation, state_path=args.state_file)
+    ok = guarded_cleanup(
+        args.generation,
+        state_path=args.state_file,
+        expected_instance_id=inst_id,
+    )
     log("guard exit ok={}".format(ok))
     return 0 if ok else 2
 
