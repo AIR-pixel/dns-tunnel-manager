@@ -164,14 +164,17 @@ function Get-NetRoute {
 }
 
 function Set-NetIPInterface {
-    param([string]$InterfaceAlias, [string]$AddressFamily, [int]$InterfaceMetric, [string]$AutomaticMetric, $ErrorAction)
+    param([string]$InterfaceAlias, [int]$InterfaceIndex, [string]$AddressFamily, [int]$InterfaceMetric, [string]$AutomaticMetric, $ErrorAction)
     if ($FaultMode -eq 'fail_set_metric') {
         throw 'Simulated Set-NetIPInterface failure'
     }
     $st = Load-MockState
     $matched = $false
     foreach ($a in @($st.adapters)) {
-        if ($a.Name -eq $InterfaceAlias) {
+        $hit = $false
+        if ($PSBoundParameters.ContainsKey('InterfaceIndex') -and [int]$a.InterfaceIndex -eq $InterfaceIndex) { $hit = $true }
+        elseif ($InterfaceAlias -and $a.Name -eq $InterfaceAlias) { $hit = $true }
+        if ($hit) {
             $matched = $true
             if ($AutomaticMetric -eq 'Enabled') {
                 $a.AutomaticMetric = 'Enabled'
@@ -182,21 +185,26 @@ function Set-NetIPInterface {
         }
     }
     if (-not $matched) {
-        throw "Adapter $InterfaceAlias not found"
+        throw "Adapter (alias='$InterfaceAlias', ifIndex=$InterfaceIndex) not found"
     }
     Save-MockState $st
 }
 
 function New-NetRoute {
-    param([string]$DestinationPrefix, [string]$InterfaceAlias, [string]$NextHop, [int]$RouteMetric, [string]$PolicyStore = 'PersistentStore', $ErrorAction)
+    param([string]$DestinationPrefix, [string]$InterfaceAlias, [int]$InterfaceIndex, [string]$NextHop, [int]$RouteMetric, [string]$PolicyStore = 'PersistentStore', $ErrorAction)
     $st = Load-MockState
-    $ad = @($st.adapters | Where-Object { $_.Name -eq $InterfaceAlias }) | Select-Object -First 1
-    if (-not $ad) { throw "Adapter $InterfaceAlias not found" }
+    $ad = $null
+    if ($PSBoundParameters.ContainsKey('InterfaceIndex')) {
+        $ad = @($st.adapters | Where-Object { [int]$_.InterfaceIndex -eq $InterfaceIndex }) | Select-Object -First 1
+    } elseif ($InterfaceAlias) {
+        $ad = @($st.adapters | Where-Object { $_.Name -eq $InterfaceAlias }) | Select-Object -First 1
+    }
+    if (-not $ad) { throw "Adapter (alias='$InterfaceAlias', ifIndex=$InterfaceIndex) not found" }
     $routes = New-Object 'System.Collections.Generic.List[object]'
     foreach ($r in @($st.routes)) { $routes.Add($r) }
     $routes.Add([ordered]@{
         DestinationPrefix = $DestinationPrefix
-        InterfaceAlias    = $InterfaceAlias
+        InterfaceAlias    = $ad.Name
         InterfaceIndex    = [int]$ad.InterfaceIndex
         NextHop           = $NextHop
         RouteMetric       = [int]$RouteMetric
@@ -440,6 +448,57 @@ class DualNicConfigTests(unittest.TestCase):
             r_dup_guid = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
             self.assertNotEqual(r_dup_guid.returncode, 0)
             self.assertFalse(os.path.isfile(state_path))
+
+            # H. Crash/interrupt window: system mutated while snapshot stayed status='applying', applied=False
+            #    Rollback MUST NOT skip it, MUST exit 2 (UNKNOWN), and MUST preserve dual_nic_state.json!
+            with open(mock_path, "w", encoding="utf-8") as f:
+                json.dump(initial_sys, f)
+            r_apply_h = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
+            self.assertEqual(r_apply_h.returncode, 0, r_apply_h.stdout + r_apply_h.stderr)
+            with open(state_path, encoding="utf-8") as f:
+                interrupted_snap = json.load(f)
+            # Simulate crash right after Set-NetIPInterface & New-NetRoute mutated the OS, before status='applied' was persisted
+            for iface in interrupted_snap["interfaces"]:
+                if iface["role"] == "secondary":
+                    iface["applied"] = False
+                    iface["applied_metric"] = None
+                    iface["status"] = "applying"
+            interrupted_snap["pinned_routes"][0]["applied"] = False
+            interrupted_snap["pinned_routes"][0]["status"] = "applying"
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(interrupted_snap, f)
+            r_rb_h = run_ps(harness, script_copy, cfg_path, mock_path, "rollback")
+            self.assertEqual(r_rb_h.returncode, 2, r_rb_h.stdout + r_rb_h.stderr)
+            self.assertTrue(os.path.isfile(state_path), "Snapshot MUST be preserved for interrupted 'applying' items")
+            os.remove(state_path)
+
+            # I. GUID vanishes while pinned routes are STILL pending rollback (even though another adapter reuses old alias)
+            #    Rollback MUST NOT delete any route, MUST exit 2, and MUST preserve snapshot!
+            with open(mock_path, "w", encoding="utf-8") as f:
+                json.dump(initial_sys, f)
+            r_apply_i = run_ps(harness, script_copy, cfg_path, mock_path, "apply")
+            self.assertEqual(r_apply_i.returncode, 0, r_apply_i.stdout + r_apply_i.stderr)
+            with open(mock_path, encoding="utf-8") as f:
+                sys_i = json.load(f)
+            # Confirm pinned route IS currently present before GUID disappears
+            routes_before_i = copy.deepcopy(sys_i["routes"])
+            self.assertTrue(any(rt["DestinationPrefix"] == "203.0.113.53/32" for rt in routes_before_i))
+            # Replace secondary adapter's GUID while keeping the same alias 'Ethernet'
+            for a in sys_i["adapters"]:
+                if a["Name"] == "Ethernet":
+                    a["InterfaceGuid"] = "{88888888-8888-8888-8888-888888888888}"
+            with open(mock_path, "w", encoding="utf-8") as f:
+                json.dump(sys_i, f)
+            r_rb_i = run_ps(harness, script_copy, cfg_path, mock_path, "rollback")
+            self.assertEqual(r_rb_i.returncode, 2, r_rb_i.stdout + r_rb_i.stderr)
+            self.assertTrue(os.path.isfile(state_path), "Snapshot MUST be preserved when GUID vanishes with pending routes")
+            with open(mock_path, encoding="utf-8") as f:
+                sys_i_after = json.load(f)
+            self.assertEqual(
+                sys_i_after["routes"], routes_before_i,
+                "NO route may be deleted via alias fallback when adapter GUID is absent/changed",
+            )
+            os.remove(state_path)
 
             # G. Concurrent lockfile blocks apply without modifying system
             with open(mock_path, "w", encoding="utf-8") as f:

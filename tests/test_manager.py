@@ -16,10 +16,23 @@ import threading
 import time
 import unittest
 
-os.environ.setdefault(
-    "DNS_TUNNEL_MANAGER_CONFIG",
-    os.path.join(tempfile.gettempdir(), "dns_tunnel_manager_test_nonexistent_config.json"),
-)
+import atexit as _atexit
+import shutil as _shutil
+
+_ORIG_CFG_ENV = os.environ.get("DNS_TUNNEL_MANAGER_CONFIG")
+_TEST_CFG_DIR = tempfile.mkdtemp(prefix="dtm_test_mgr_cfg_")
+os.environ["DNS_TUNNEL_MANAGER_CONFIG"] = os.path.join(_TEST_CFG_DIR, "nonexistent_config.json")
+
+
+def _restore_mgr_cfg_env():
+    if _ORIG_CFG_ENV is None:
+        os.environ.pop("DNS_TUNNEL_MANAGER_CONFIG", None)
+    else:
+        os.environ["DNS_TUNNEL_MANAGER_CONFIG"] = _ORIG_CFG_ENV
+    _shutil.rmtree(_TEST_CFG_DIR, ignore_errors=True)
+
+
+_atexit.register(_restore_mgr_cfg_env)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")

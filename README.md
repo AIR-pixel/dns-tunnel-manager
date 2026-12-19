@@ -62,7 +62,7 @@ flowchart LR
    - **并行逐路探测**：绕开聚合器直查每一路端口，以首字节延迟识别卡死路，防止坏路躲在健康路后面。
    - **分级恢复 + 代际守卫（`GenerationGuard`）**：区分超时、慢速（≥ 2500 ms）与卡死路，连续 3 次异常才重建；同时为每次启停/重建分配单调递增代际号，后台慢探针或旧代际自动重建回调若发现代际已更新，会直接丢弃操作，显著降低快速停止/重启时旧代际回调干扰新隧道的风险。
 4. **TUN 代际清理守护与便携运行（`tun_guard.py` + `stop-tun.ps1`）**
-   - 独立看门狗采用 **fail-closed（默认拒绝）** 策略：仅当 `.tun_state.json` 存在、合法且代际号严格匹配时才调用 `stop-tun.ps1 --tun-only`；状态缺失/损坏时拒绝执行破坏性操作。当前实验版本的清理脚本仅终止状态文件中明确登记的本实例 `sing-box` PID，对网卡、路由、DNS 与系统代理均只做**只读诊断**（不按全局映像名强杀进程、不禁用或删除任何 Wintun 网卡、不修改路由或 DNS、不改动未接管的系统代理）；且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。
+   - 独立看门狗与清理脚本共用 **跨进程互斥锁（`.tun_state.json.lock`）** 与 **fail-closed（默认拒绝）** 协议：启动时生成唯一 UUID `instance_id` 与代际号（`version = 2`），拒绝覆盖其他活动实例的状态文件；`pid_alive()` 采用三态查询（查询返回 `UNKNOWN` 时绝不触发破坏性清理）。调用 `stop-tun.ps1` 时显式传入 `-ExpectedGeneration` 与 `-ExpectedInstanceId`，脚本在锁内双重核验代际、`instance_id`、进程名（`sing-box`/`sing_box`）与 `StartTime` 后才终止已登记 PID，并将非 `ObjectNotFound` 的进程查询错误归类为 `UNKNOWN`；对网卡、路由、DNS 与系统代理均只做**只读诊断**，且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。
    - 隧道与 TUN 两个开关完全独立；所有路径按文件位置解析，零第三方运行时依赖，不写开机自启。
    - **完整单元测试与故障注入套件**（含真实本地回环 Mock UDP DNS、Mock TCP 服务端、fail-closed 状态校验，以及 PowerShell 7.4 语法与回滚失败保快照模拟测试）。
 
@@ -172,7 +172,7 @@ python tun_guard.py --watch-name sing-box --generation 1
 TUN 出现残留时，以管理员身份运行：
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -File src\scripts\stop-tun.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File src\scripts\stop-tun.ps1 -ExpectedGeneration <gen> -ExpectedInstanceId <uuid>
 ```
 
 加 `--tun-only` 时只清理 TUN，保留隧道进程。

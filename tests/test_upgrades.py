@@ -15,10 +15,23 @@ import threading
 import time
 import unittest
 
-os.environ.setdefault(
-    "DNS_TUNNEL_MANAGER_CONFIG",
-    os.path.join(tempfile.gettempdir(), "dns_tunnel_manager_test_nonexistent_config.json"),
-)
+import atexit as _atexit
+import shutil as _shutil
+
+_ORIG_CFG_ENV = os.environ.get("DNS_TUNNEL_MANAGER_CONFIG")
+_TEST_CFG_DIR = tempfile.mkdtemp(prefix="dtm_test_upg_cfg_")
+os.environ["DNS_TUNNEL_MANAGER_CONFIG"] = os.path.join(_TEST_CFG_DIR, "nonexistent_config.json")
+
+
+def _restore_upg_cfg_env():
+    if _ORIG_CFG_ENV is None:
+        os.environ.pop("DNS_TUNNEL_MANAGER_CONFIG", None)
+    else:
+        os.environ["DNS_TUNNEL_MANAGER_CONFIG"] = _ORIG_CFG_ENV
+    _shutil.rmtree(_TEST_CFG_DIR, ignore_errors=True)
+
+
+_atexit.register(_restore_upg_cfg_env)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
@@ -698,21 +711,130 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
                 def poll(self):
                     return self.rc
 
-            tun_guard.write_tun_generation(1, state_path=state_path, pid=8888)
+            inst_id = tun_guard.write_tun_generation(1, state_path=state_path, pid=8888)
+            t.gen_guard.next_generation()
+            t.instance_id = inst_id
             t.proc = FakeProc(8888)
-            seen_state_during_cleanup = []
+            seen_calls = []
 
             def fake_run_stop_tun(**kw):
                 st = tun_guard.read_tun_state(kw.get("state_path"))
-                seen_state_during_cleanup.append(st)
+                seen_calls.append((st, kw.get("expected_gen"), kw.get("expected_instance_id")))
                 return True
 
-            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(tunmod, "run_stop_tun", side_effect=fake_run_stop_tun),                  mock.patch.object(tunmod, "pids_by_image_state", return_value=(ResourceState.ABSENT, [])):
+            # 2a. 若后置 self.state() 返回 UNKNOWN，绝不能提前删除状态文件
+            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(tunmod, "run_stop_tun", side_effect=fake_run_stop_tun),                  mock.patch.object(tunmod, "pids_by_images_state", return_value=(ResourceState.UNKNOWN, [])):
+                ok_unk, msg_unk = t.off_elevated()
+                self.assertFalse(ok_unk)
+                self.assertIn("保留状态文件", msg_unk)
+                self.assertTrue(os.path.exists(state_path))
+
+            # 2b. 正常关闭：传入 expected_gen 与 expected_instance_id，且后置 ABSENT 后才删状态文件
+            seen_calls.clear()
+            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(tunmod, "run_stop_tun", side_effect=fake_run_stop_tun),                  mock.patch.object(tunmod, "pids_by_images_state", return_value=(ResourceState.ABSENT, [])):
                 ok, _msg = t.off_elevated()
                 self.assertTrue(ok)
-                self.assertEqual(len(seen_state_during_cleanup), 1)
-                self.assertEqual(seen_state_during_cleanup[0]["pid"], 8888)
+                self.assertEqual(len(seen_calls), 1)
+                st_seen, exp_g, exp_i = seen_calls[0]
+                self.assertEqual(st_seen["pid"], 8888)
+                self.assertEqual(exp_g, 1)
+                self.assertEqual(exp_i, inst_id)
                 self.assertFalse(os.path.exists(state_path))
+
+    def test_tunnel_start_aborts_when_stop_locked_fails(self):
+        from unittest import mock
+
+        class StubbornProc:
+            def __init__(self):
+                self.pid = 7777
+            def terminate(self):
+                pass
+            def kill(self):
+                pass
+            def wait(self, timeout=None):
+                pass
+            def poll(self):
+                return None
+
+        t = tunnelmod.Tunnel(log=lambda _m: None)
+        stubborn = StubbornProc()
+        t.clients = [(10801, stubborn)]
+        t.threads = 1
+
+        with mock.patch.object(tunnelmod, "popen") as m_popen:
+            ok, msg = t.start(2)
+            self.assertFalse(ok)
+            self.assertIn("未确认退出", msg)
+            m_popen.assert_not_called()
+            # Live handle MUST be retained
+            self.assertEqual(len(t.clients), 1)
+            self.assertIs(t.clients[0][1], stubborn)
+
+        # Also validate invalid public start() arguments
+        t2 = tunnelmod.Tunnel(log=lambda _m: None)
+        ok_bool, _ = t2.start(True)
+        self.assertFalse(ok_bool)
+        ok_zero, _ = t2.start(0)
+        self.assertFalse(ok_zero)
+
+    def test_two_tun_instances_cannot_clobber_active_state(self):
+        from unittest import mock
+        from gui_core import tun as tunmod
+
+        class LiveProc:
+            def __init__(self, pid):
+                self.pid = pid
+            def poll(self):
+                return None
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, ".tun_state.json")
+            t1 = tunmod.Tun(log=lambda _m: None, state_path=state_path)
+            t2 = tunmod.Tun(log=lambda _m: None, state_path=state_path)
+
+            popen_calls = []
+
+            def fake_popen(cmd, **_kw):
+                popen_calls.append(cmd)
+                return LiveProc(9000 + len(popen_calls))
+
+            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(t1, "ready_files", return_value=[]),                  mock.patch.object(t2, "ready_files", return_value=[]),                  mock.patch.object(tunmod, "socks_ok", return_value=True),                  mock.patch.object(tunmod, "popen", side_effect=fake_popen),                  mock.patch.object(tunmod.time, "sleep", return_value=None):
+                ok1, _msg1 = t1.on()
+                self.assertTrue(ok1)
+                self.assertIsNotNone(t1.instance_id)
+                st1 = tun_guard.read_tun_state(state_path)
+                self.assertEqual(st1["instance_id"], t1.instance_id)
+                self.assertEqual(st1["status"], "running")
+
+                # Second Tun instance MUST refuse to overwrite existing active state
+                ok2, msg2 = t2.on()
+                self.assertFalse(ok2)
+                self.assertIn("拒绝覆盖", msg2)
+                st_after = tun_guard.read_tun_state(state_path)
+                self.assertEqual(st_after["instance_id"], t1.instance_id)
+
+    def test_pid_alive_unknown_does_not_trigger_watchdog_cleanup(self):
+        # On non-Windows (and Windows ACCESS_DENIED), pid_alive returns None (UNKNOWN)
+        outcome = tun_guard.watch_parent_until_exit(
+            parent_pid=12345,
+            poll_interval=0.01,
+            pid_alive_fn=lambda _p: None,
+        )
+        self.assertIsNone(outcome)
+
+        # Also verify guarded_cleanup rejects plain string "success" (must be bool True or CleanupResult)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, ".tun_state.json")
+            inst = tun_guard.write_tun_generation(7, state_path=state_path, pid=7007)
+            self.assertFalse(tun_guard.guarded_cleanup(
+                7, state_path=state_path, expected_instance_id=inst,
+                cleanup_fn=lambda: "success",
+            ))
+            self.assertTrue(os.path.isfile(state_path))
 
 
 if __name__ == "__main__":

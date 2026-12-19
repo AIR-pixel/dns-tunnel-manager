@@ -1,6 +1,6 @@
 @echo off
 rem DNS Tunnel Manager launcher (portable, paths relative to this file).
-rem Starts without elevation; use launch_gui.vbs if you want the UAC prompt for TUN mode.
+rem Starts without elevation (launch_gui.vbs also launches non-elevated; run as Administrator manually if you need TUN mode).
 setlocal
 set "HERE=%~dp0"
 set "PYW="
