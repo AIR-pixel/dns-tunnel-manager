@@ -178,9 +178,14 @@ function Test-OperationLockHeld {
 function Test-StrictInt($val, [int]$min = 1, [int]$max = [int]::MaxValue) {
     if ($null -eq $val) { return $false }
     if ($val -is [bool]) { return $false }
-    if (($val -is [int]) -or ($val -is [long])) {
+    if (($val -is [byte]) -or ($val -is [sbyte]) -or ($val -is [int16]) -or ($val -is [uint16]) -or ($val -is [int]) -or ($val -is [uint32]) -or ($val -is [long])) {
         $n = [long]$val
         return ($n -ge $min -and $n -le $max)
+    }
+    if ($val -is [uint64]) {
+        if ($max -lt 0) { return $false }
+        $low = if ($min -gt 0) { [uint64]$min } else { [uint64]0 }
+        return ($val -ge $low -and $val -le [uint64]$max)
     }
     return $false
 }

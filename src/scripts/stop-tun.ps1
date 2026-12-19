@@ -58,8 +58,11 @@ function Test-StrictPositiveInt {
     param($Value)
     if ($null -eq $Value) { return $false }
     if ($Value -is [bool]) { return $false }
-    if (($Value -is [int]) -or ($Value -is [long])) {
+    if (($Value -is [byte]) -or ($Value -is [sbyte]) -or ($Value -is [int16]) -or ($Value -is [uint16]) -or ($Value -is [int]) -or ($Value -is [uint32]) -or ($Value -is [long])) {
         return ([long]$Value -gt 0 -and [long]$Value -le [int]::MaxValue)
+    }
+    if ($Value -is [uint64]) {
+        return ($Value -gt [uint64]0 -and $Value -le [uint64][int]::MaxValue)
     }
     return $false
 }
