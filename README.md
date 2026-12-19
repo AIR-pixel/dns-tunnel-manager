@@ -62,7 +62,7 @@ flowchart LR
    - **并行逐路探测**：绕开聚合器直查每一路端口，以首字节延迟识别卡死路，防止坏路躲在健康路后面。
    - **分级恢复 + 代际守卫（`GenerationGuard`）**：区分超时、慢速（≥ 2500 ms）与卡死路，连续 3 次异常才重建；同时为每次启停/重建分配单调递增代际号，后台慢探针或旧代际自动重建回调若发现代际已更新，会直接丢弃操作，显著降低快速停止/重启时旧代际回调干扰新隧道的风险。
 4. **TUN 代际清理守护与便携运行（`tun_guard.py` + `stop-tun.ps1`）**
-   - 独立看门狗与清理脚本共用 **跨进程互斥锁（`.tun_state.json.lock`）** 与 **fail-closed（默认拒绝）** 协议：启动时生成唯一 UUID `instance_id` 与代际号（`version = 2`），拒绝覆盖其他活动实例的状态文件；`pid_alive()` 采用三态查询（查询返回 `UNKNOWN` 时绝不触发破坏性清理）。调用 `stop-tun.ps1` 时显式传入 `-ExpectedGeneration` 与 `-ExpectedInstanceId`，脚本在锁内双重核验代际、`instance_id`、进程名（`sing-box`/`sing_box`）与 `StartTime` 后才终止已登记 PID，并将非 `ObjectNotFound` 的进程查询错误归类为 `UNKNOWN`；对网卡、路由、DNS 与系统代理均只做**只读诊断**，且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。
+   - `tun_guard.py` 是由 GUI 管理的内部组件（由 GUI 携带 `--parent`、`--generation`、`--instance-id` 拉起，不作为独立命令行工具使用）。看门狗与清理脚本共用 **操作系统内核托管的跨进程文件锁（`<state_path>.lock`，Windows `msvcrt.locking` / POSIX `flock`；进程异常退出时由内核自动释放，残留锁文件不会阻塞后续操作）** 与 **fail-closed（默认拒绝）** 协议：启动时生成唯一 UUID `instance_id` 与代际号（`version = 2`），拒绝覆盖其他活动实例的状态文件；`pid_alive()` 采用三态查询（查询返回 `UNKNOWN` 时绝不触发破坏性清理）。调用 `stop-tun.ps1` 时显式传入 `-ExpectedGeneration` 与 `-ExpectedInstanceId`，脚本在锁内双重核验代际、`instance_id`、进程名（`sing-box`/`sing_box`）与 `StartTime` 后才终止已登记 PID，并将非 `ObjectNotFound` 的进程查询错误归类为 `UNKNOWN`；对网卡、路由、DNS 与系统代理均只做**只读诊断**，且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。TUN 进程身份校验（代际、`instance_id`、`StartTime`）仍属**实验性**实现：**原生 Windows 实机验证与 GUI / 看门狗异常终止场景的验证尚未完成**。
    - 隧道与 TUN 两个开关完全独立；所有路径按文件位置解析，零第三方运行时依赖，不写开机自启。
    - **完整单元测试与故障注入套件**（含真实本地回环 Mock UDP DNS、Mock TCP 服务端、fail-closed 状态校验，以及 PowerShell 7.4 语法与回滚失败保快照模拟测试）。
 
@@ -92,12 +92,15 @@ dns-tunnel-manager/
 │   │   └── tun.py                 # TUN 全局模式与代际同步
 │   └── scripts/
 │       └── stop-tun.ps1           # 管理员权限下清理 TUN
+├── extras/
+│   └── dual-nic/                  # 可选双网卡双路由分流脚本（实验性，独立于主程序）
 └── tests/
     ├── conftest.py
     ├── test_manager.py            # 基础配置 / 端口校验 / 探测 / 进程 / 聚合器 / 桥接测试
     ├── test_upgrades.py           # Resolver 测速 / GenerationGuard / EWMA 与熔断 / 生命周期测试
     ├── test_dual_nic.py           # 双网卡配置校验与跨进程持久化 PowerShell 故障注入测试
-    └── test_stop_tun.py           # stop-tun.ps1 行为契约模拟测试
+    ├── test_stop_tun.py           # stop-tun.ps1 行为契约模拟测试
+    └── test_gui_lifecycle.py      # GUI 关闭 / 取消关闭 / 在途任务排空 / Monitor 恢复生命周期测试
 ```
 
 ## 快速开始
@@ -166,8 +169,9 @@ python src/gui_core/resolver_bench.py --resolvers 8.8.8.8,1.1.1.1,9.9.9.9 --json
 cd src
 python socks_aggregator.py --upstreams 7001-7004 --listen 7000 --failure-threshold 3 --cooldown 15 --stats
 python http_bridge.py --listen 8080 --socks 7000
-python tun_guard.py --watch-name sing-box --generation 1
 ```
+
+`tun_guard.py` 是由 GUI 内部管理的 TUN 看门狗组件，由 GUI 在启动 TUN 时携带 `--parent`、`--generation` 与 `--instance-id` 拉起，不建议单独手动运行。
 
 TUN 出现残留时，以管理员身份运行：
 
@@ -175,7 +179,7 @@ TUN 出现残留时，以管理员身份运行：
 powershell -NoProfile -ExecutionPolicy Bypass -File src\scripts\stop-tun.ps1 -ExpectedGeneration <gen> -ExpectedInstanceId <uuid>
 ```
 
-加 `--tun-only` 时只清理 TUN，保留隧道进程。
+`--tun-only` 是保留的旧版兼容参数：脚本本来就只处理状态文件中登记的那个 TUN 实例，该参数不会扩大清理范围；脚本从不按进程名或端口全局清扫第三方进程，也不修改 DNS、路由、网卡或系统代理。
 
 ## 运行测试
 
@@ -194,7 +198,8 @@ python -m unittest discover -s tests
 
 - 通过接口跃点分离，让默认路由留在主网卡；
 - 把指定的解析器主机路由（`/32`）或内网网段（CIDR）钉到副网卡网关；
-- `-DryRun` 预览所有变更；`apply` / `rollback` 使用互斥锁文件防并发，保存 `version = 2` 且绑定 `InterfaceGuid` 的快照（区分 `before` / `planned` / `applied`），拒绝覆盖已有冲突路由且禁用实验期动态 IPv6 路由删除；`rollback` 仅恢复实际修改项并做独立回读验证，任一步失败或验证未通过均保留快照并返回退出码 `2`。
+- `-DryRun` 预览所有变更；`apply` / `rollback` 使用操作系统内核托管的文件句柄锁（`.dual_nic_router.lock`，`FileShare.None`）防并发，进程崩溃时由内核自动释放；`apply` 在动系统前保存 `version = 3` 且绑定 `InterfaceGuid` 的快照，并先做 JSON 往返 + 完整 schema 校验，每次修改前原子落盘 `status = "applying"`，改后回读再写 `applied`；拒绝覆盖已有冲突路由且禁用实验期动态 IPv6 路由删除。`rollback` 只接受 `version = 3`：旧版 `version = 2` 快照一律拒绝自动回滚并原样保留供人工核查；`applying` / `unknown` 项绝不跳过，GUID 不存在或有歧义时绝不回退旧网卡名，回滚末尾做独立回读验证。
+- 退出码：`0` = 正常完成（或没有快照、无需回滚）；`1` = 配置 / 环境 / 权限 / 锁占用 / schema / 运行时错误（包括旧版 `version = 2` 快照被拒绝自动回滚）；`2` = 部分回滚失败、存在待处理的 `applying` / `unknown` 项或恢复回读验证失败。任何非零退出码都表示系统**可能仍处于修改后状态**，此时必须保留快照并人工核查。
 
 它与主程序相互独立，不影响上面的核心功能和测试。
 

@@ -14,8 +14,9 @@
 1. **接口跃点分离**：给副网卡设较大的接口跃点（默认 `9000`），可选给主网卡设较小的跃点，使主网卡在默认路由竞争中胜出。
 2. **精确分流（Pinned Routes）**：把配置里列出的主机（`/32`）或子网（CIDR）路由钉到副网卡网关并设较低路由跃点；若前缀已存在冲突路由，`apply` 会直接中止，拒绝静默覆盖。
 3. **动态 IPv6 路由保持禁用**：当前实验版本明确禁用 `remove_secondary_ipv6_default_route`（设为 `true` 会直接报错中止），直到在真实 Windows 主机上验证完 RA / DHCPv6 恢复语义。
-4. **互斥锁与 `version = 2` GUID 快照**：`apply` / `rollback` 均使用互斥锁文件 `.dual_nic_router.lock` 防止并发执行；改动前通过唯一临时文件和非覆盖原子移动保存双网卡的 `InterfaceGuid` 与原始 IPv4 跃点配置（区分 `before` / `planned` / `applied`）。
-5. **可验证回滚与防盲覆**：`rollback` 严格校验快照 `version = 2`，按 `InterfaceGuid` 定位网卡，跳过 `apply` 未修改的接口，拒绝盲目覆盖被外部修改过的跃点值，区分路由查询的 `ABSENT` 与 `UNKNOWN`，并在回滚末尾执行独立的回读验证（`Test-RestoredState`）。只有所有步骤成功且回读验证通过才会删除快照；否则保留 `dual_nic_state.json` 并返回退出码 `2`。
+4. **操作系统托管锁与 `version = 3` GUID 快照**：`apply` / `rollback` 使用操作系统内核托管的文件句柄锁 `.dual_nic_router.lock`（`FileShare.None`）防止并发执行；进程崩溃时锁由内核自动释放，盘上残留的锁文件不会阻塞后续恢复。改动前（`-DryRun` 同样执行校验）先保存双网卡的 `InterfaceGuid` 与原始 IPv4 跃点配置为 `version = 3` 快照，并对快照做 JSON 往返 + 完整 schema 校验，校验不通过（例如原始接口跃点缺失或非法）时在修改系统前中止；每次修改前先原子落盘 `status = "applying"`，修改后回读系统状态，再写入 `applied`。
+5. **可验证回滚与防盲覆**：`rollback` 只接受 `version = 3` 快照；旧版 `version = 2` 快照（没有 `applying` 预写保证，其中的 `planned` 可能是中断残留）一律拒绝自动回滚并原样保留，需人工核查。回滚按唯一 `InterfaceGuid` 定位网卡，GUID 不存在或有歧义时绝不回退旧网卡名；绝不跳过 `applying` / `unknown` 项；拒绝盲目覆盖被外部修改过的跃点值；区分路由查询的 `ABSENT` 与 `UNKNOWN`；回滚末尾执行独立的回读验证（`Test-RestoredState`）。只有所有步骤成功且回读验证通过才会删除快照；否则保留 `dual_nic_state.json`。
+6. **退出码：`0` = 正常完成（或没有快照、无需回滚）；`1` = 配置 / 环境 / 权限 / 锁占用 / schema / 运行时错误（包括旧版 `version = 2` 快照被拒绝自动回滚）；`2` = 部分回滚失败、存在待处理的 `applying` / `unknown` 项或恢复回读验证失败。任何非零退出码都表示系统「可能仍处于修改后状态」，此时必须保留快照并人工核查**。
 
 ### 使用方法
 
@@ -31,6 +32,11 @@ powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action rollback 
 ```
 
 可用 `-ConfigPath <路径>` 指定其它配置文件。
+
+### 注意事项
+
+- 钉死路由写入 `PersistentStore`，回滚与回滚后验证会同时查询 `PersistentStore` 与 `ActiveStore`；重启后的持久性与恢复行为仍需在真实 Windows 主机上验证。
+- 若某个钉死前缀已存在经由其它网卡的冲突路由，`apply` 会拒绝修改并以非零退出码退出。
 
 ### 配置字段
 
@@ -65,8 +71,9 @@ This folder is standalone and does not affect the main manager or its core tests
 1. **Interface metric separation**: raise the secondary adapter's interface metric (default `9000`) and optionally set the primary adapter's metric so the primary keeps the lowest-metric default route.
 2. **Pinned routes**: add configured IPv4 host (`/32`) or subnet (CIDR) routes via the secondary gateway with a low route metric. If a conflicting pre-existing route is present for any prefix, `apply` aborts instead of overwriting it.
 3. **Dynamic IPv6 route removal disabled**: `remove_secondary_ipv6_default_route` is explicitly disabled in this experimental release (setting it to `true` aborts) until real Windows RA/DHCPv6 restoration semantics are verified.
-4. **Operation lockfile, `applying` write-ahead state & `version = 2` GUID-verified snapshot**: `apply` and `rollback` acquire an exclusive lockfile (`.dual_nic_router.lock`). Before making changes, `apply` writes a `version = 2` snapshot (`dual_nic_state.json`) recording distinct normalized `InterfaceGuid` values and `before` / `planned` / `applied` / `status` fields via a non-overwriting atomic move. Before each metric or route mutation, `apply` re-verifies the adapter's unique `InterfaceGuid`, persists `status = "applying"` atomically, executes the change by confirmed `InterfaceIndex`, reads back the live system state, and only then persists `status = "applied"` / `applied = true`.
-5. **Strict GUID-only verified rollback & external-change protection**: `rollback` validates schema `version = 2` (including normalized GUID uniqueness, route-to-secondary GUID binding, and valid status transitions), NEVER skips items left in `applying` or `unknown` state, NEVER falls back to old interface aliases when an `InterfaceGuid` is `ABSENT` or ambiguous, refuses to blindly overwrite externally modified metrics, distinguishes `ABSENT` from `UNKNOWN` query failures, and runs an independent post-rollback verification pass (`Test-RestoredState`). The snapshot is removed ONLY when all steps succeed and verification passes; otherwise `dual_nic_state.json` is preserved and the script exits with code `2`.
+4. **OS-held operation lock, `applying` write-ahead state & `version = 3` GUID-verified snapshot**: `apply` and `rollback` acquire an OS-held exclusive file-handle lock (`.dual_nic_router.lock`, `FileShare.None`); the kernel releases it if the process crashes, so a leftover lock file never blocks recovery. Before making changes (also checked under `-DryRun`), `apply` writes a `version = 3` snapshot (`dual_nic_state.json`) recording distinct normalized `InterfaceGuid` values and `before` / `planned` / `applied` / `status` fields via a non-overwriting atomic move, and runs a full JSON round-trip `Assert-ValidState` check on it, aborting before any OS change if validation fails (for example a missing or invalid original interface metric). Before each metric or route mutation, `apply` re-verifies the adapter's unique `InterfaceGuid`, persists `status = "applying"` atomically, executes the change by confirmed `InterfaceIndex`, reads back the live system state, and only then persists `status = "applied"` / `applied = true`.
+5. **Strict GUID-only verified rollback & external-change protection**: `rollback` accepts only schema `version = 3` (including normalized GUID uniqueness, route-to-secondary GUID binding, and valid status transitions); legacy `version = 2` snapshots (created without write-ahead `applying` guarantees, where `planned` may be an interrupted leftover) are refused for automatic rollback and preserved untouched for manual inspection. Rollback NEVER skips items left in `applying` or `unknown` state, NEVER falls back to old interface aliases when an `InterfaceGuid` is `ABSENT` or ambiguous, refuses to blindly overwrite externally modified metrics, distinguishes `ABSENT` from `UNKNOWN` query failures, and runs an independent post-rollback verification pass (`Test-RestoredState`). The snapshot is removed ONLY when all steps succeed and verification passes; otherwise `dual_nic_state.json` is preserved.
+6. **Exit codes: `0` = completed cleanly (or no snapshot, nothing to roll back); `1` = config / environment / privilege / lock contention / schema / runtime error (including a legacy `version = 2` snapshot refused for automatic rollback); `2` = partial rollback failure, pending `applying` / `unknown` item, or post-rollback restore verification failure. Any non-zero exit means the system "may still be modified", and the snapshot must be kept for manual inspection**.
 
 ### Usage
 

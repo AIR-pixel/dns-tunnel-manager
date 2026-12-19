@@ -62,8 +62,8 @@ flowchart LR
    - **Parallel per-route probing**: bypasses the aggregator to inspect each route directly by first-byte latency so stalled routes do not hide behind healthy ones.
    - **Tiered auto-recovery + `GenerationGuard`**: distinguishes timeouts, slow responses (≥ 2500 ms), and stalled routes, rebuilding only after 3 consecutive failures. Every start/stop/rebuild advances a thread-safe monotonic generation counter so stale background probes or callbacks from generation `N` are discarded when generation `N+1` is active, significantly reducing cross-generation race conditions during rapid stop/restart cycles.
 4. **Fail-Closed TUN State Guard & Read-Only Network Diagnostics (`tun_guard.py` + `stop-tun.ps1`)**
-   - The GUI, watchdog, and cleanup script share a **cross-process lockfile (`.tun_state.json.lock`)** and **fail-closed** ownership protocol (schema `version = 2`): each TUN launch allocates a monotonic generation token and unique UUID `instance_id`, refuses to clobber an existing active state file, and uses tri-state `pid_alive()` (never triggering destructive cleanup on `UNKNOWN`).
-   - `stop-tun.ps1` requires explicit `-ExpectedGeneration` and `-ExpectedInstanceId` inside the lock, verifies both against `.tun_state.json` as well as process image name (`sing-box`/`sing_box`) and recorded `StartTime`, and treats unexpected `Get-Process` errors as `UNKNOWN` rather than "already exited". All adapter, route, DNS, and system-proxy checks remain **strictly read-only**, and non-elevated GUI sessions refuse to spawn unmanaged detached elevated TUN instances.
+   - `tun_guard.py` is an internal component managed by the GUI (launched by the GUI with `--parent`, `--generation`, and `--instance-id`; not meant as a standalone CLI). The GUI, watchdog, and cleanup script share an **OS-held cross-process file lock (`<state_path>.lock`, Windows `msvcrt.locking` / POSIX `flock`; released by the kernel if a process dies, so a leftover lock file never blocks later operations)** and a **fail-closed** ownership protocol (schema `version = 2`): each TUN launch allocates a monotonic generation token and unique UUID `instance_id`, refuses to clobber an existing active state file, and uses tri-state `pid_alive()` (never triggering destructive cleanup on `UNKNOWN`).
+   - `stop-tun.ps1` requires explicit `-ExpectedGeneration` and `-ExpectedInstanceId` inside the lock, verifies both against `.tun_state.json` as well as process image name (`sing-box`/`sing_box`) and recorded `StartTime`, and treats unexpected `Get-Process` errors as `UNKNOWN` rather than "already exited". All adapter, route, DNS, and system-proxy checks remain **strictly read-only**, and non-elevated GUI sessions refuse to spawn unmanaged detached elevated TUN instances. TUN process-identity checks (generation, `instance_id`, `StartTime`) remain **experimental**: **native Windows host validation and abnormal-termination scenarios are still pending**.
    - Independent tunnel and TUN toggles, zero third-party runtime dependencies, fully relative path resolution, no auto-start entries.
    - **Comprehensive unit & fault-injection test suite** (covering loopback mock UDP DNS, loopback mock TCP upstreams, fail-closed state validation, and PowerShell 7.4 persistent-state behavioral mock tests).
 
@@ -99,7 +99,8 @@ dns-tunnel-manager/
     ├── test_manager.py            # Config / port validation / probes / proc / aggregator / bridge
     ├── test_upgrades.py           # Resolver bench / GenerationGuard / EWMA & circuit breaker / lifecycle
     ├── test_dual_nic.py           # Dual-NIC config & persistent-state PowerShell fault injection
-    └── test_stop_tun.py           # stop-tun.ps1 PowerShell behavioral contract tests
+    ├── test_stop_tun.py           # stop-tun.ps1 PowerShell behavioral contract tests
+    └── test_gui_lifecycle.py      # GUI close / cancel-close / in-flight worker drain / monitor restart lifecycle tests
 ```
 
 ## Quick Start
@@ -146,7 +147,7 @@ All pure-Python tests run cross-platform without Windows or external binaries. W
 
 ## Optional Extra: Dual-NIC Split Routing (`extras/dual-nic/`)
 
-For multi-homed Windows workstations connected to an external uplink on a primary adapter and an internal LAN on a secondary adapter, see [`extras/dual-nic/README.md`](extras/dual-nic/README.md). It is independent of the core manager, uses an exclusive lockfile and `version = 2` GUID-verified snapshots (`before` / `planned` / `applied`), keeps dynamic IPv6 default route removal disabled in this experimental release, and preserves the snapshot on any rollback or post-rollback verification failure.
+For multi-homed Windows workstations connected to an external uplink on a primary adapter and an internal LAN on a secondary adapter, see [`extras/dual-nic/README.md`](extras/dual-nic/README.md). It is independent of the core manager, uses an OS-held exclusive file-handle lock (`.dual_nic_router.lock`, `FileShare.None`, released by the kernel on crash) and `version = 3` GUID-verified snapshots with a write-ahead `applying` status validated by a JSON round-trip schema check before any system change, keeps dynamic IPv6 default route removal disabled in this experimental release, refuses automatic rollback of legacy `version = 2` snapshots while preserving them for manual inspection, never skips `applying` / `unknown` items, and preserves the snapshot on any rollback or post-rollback verification failure. Exit codes: `0` = completed cleanly (or no snapshot, nothing to roll back); `1` = config / environment / privilege / lock contention / schema / runtime error (including a legacy `version = 2` snapshot refused for automatic rollback); `2` = partial rollback failure, pending `applying` / `unknown` item, or post-rollback restore verification failure. Any non-zero exit means the system **may still be modified**, and the snapshot must be kept for manual inspection.
 
 ## Disclaimer
 

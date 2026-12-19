@@ -26,8 +26,8 @@ http_bridge.py —— SOCKS5 转 HTTP 代理
     python http_bridge.py --listen 8080 --socks 7000 --verbose
 
 配合：
-    python tunnel_up.py --n 8 --stats              # 先起隧道
-    python http_bridge.py --listen 8080            # 再起桥
+    python socks_aggregator.py --upstreams 7001-7004 --listen 7000   # 先起聚合器
+    python http_bridge.py --listen 8080 --socks 7000   # 再起桥
     系统代理填  http=127.0.0.1:8080
 """
 
