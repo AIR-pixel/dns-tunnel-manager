@@ -16,6 +16,11 @@ import threading
 import time
 import unittest
 
+os.environ.setdefault(
+    "DNS_TUNNEL_MANAGER_CONFIG",
+    os.path.join(tempfile.gettempdir(), "dns_tunnel_manager_test_nonexistent_config.json"),
+)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 if SRC not in sys.path:
@@ -646,10 +651,45 @@ class AdapterScriptTests(unittest.TestCase):
         self.assertNotIn("InternetSetOption", text)
         self.assertIn("TotalMetric", text)
 
-    def test_launch_vbs_writes_unicode_ps1(self):
+    def test_launch_vbs_direct_non_elevated_no_temp_ps1(self):
         with open(os.path.join(ROOT, "launch_gui.vbs"), encoding="utf-8") as f:
             vbs = f.read()
-        self.assertIn("CreateTextFile(ps1, True, True)", vbs)
+        self.assertNotIn("CreateTextFile", vbs)
+        self.assertNotIn("RunAs", vbs)
+        self.assertIn("sh.Run", vbs)
+
+
+class PortValidationAndDocsParityTests(unittest.TestCase):
+    def test_validate_local_ports_rejects_overlap_and_overflow(self):
+        self.assertEqual(cfg.validate_local_ports(7001, 4, 7000, 8080), (7001, 7004))
+        with self.assertRaises(ValueError):
+            cfg.validate_local_ports(65535, 2, 7000, 8080)
+        with self.assertRaises(ValueError):
+            cfg.validate_local_ports(7001, 4, 8080, 8080)
+        with self.assertRaises(ValueError):
+            cfg.validate_local_ports(7001, 4, 7002, 8080)
+        with self.assertRaises(ValueError):
+            cfg.validate_local_ports(7001, 4, 7000, 7004)
+
+    def test_merge_config_rejects_overlapping_ports(self):
+        merged, warnings = cfg.merge_config_with_warnings({
+            "client_base": 7000,
+            "default_routes": 4,
+            "agg_port": 7002,
+            "http_port": 8080,
+        })
+        self.assertTrue(warnings)
+        self.assertEqual(merged["agg_port"], cfg.DEFAULTS["agg_port"])
+        self.assertEqual(merged["client_base"], cfg.DEFAULTS["client_base"])
+
+    def test_readme_json_snippet_keys_match_defaults(self):
+        import re
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            text = f.read()
+        blocks = re.findall(r"```json\s*(\{[\s\S]*?\})\s*```", text)
+        self.assertTrue(blocks, "README.md should contain a JSON config snippet")
+        sample = json.loads(blocks[0])
+        self.assertEqual(set(sample.keys()), set(cfg.DEFAULTS.keys()))
 
 
 if __name__ == "__main__":

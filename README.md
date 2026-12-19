@@ -45,7 +45,7 @@ flowchart LR
     GUI --> TUN
     MON -->|"三层真出网 + 逐路并行探测<br/>校验代际号防误杀"| AGG
     MON -->|"连续异常 → 代际安全重建"| GUI
-    GUARD -->|"核对代际后清理<br/>网卡 / 路由 / DNS"| TUN
+    GUARD -->|"核对代际与 PID 后停止<br/>本实例进程 + 只读诊断"| TUN
 ```
 
 ## 四大闭环能力
@@ -62,7 +62,7 @@ flowchart LR
    - **并行逐路探测**：绕开聚合器直查每一路端口，以首字节延迟识别卡死路，防止坏路躲在健康路后面。
    - **分级恢复 + 代际守卫（`GenerationGuard`）**：区分超时、慢速（≥ 2500 ms）与卡死路，连续 3 次异常才重建；同时为每次启停/重建分配单调递增代际号，后台慢探针或旧代际自动重建回调若发现代际已更新，会直接丢弃操作，显著降低快速停止/重启时旧代际回调干扰新隧道的风险。
 4. **TUN 代际清理守护与便携运行（`tun_guard.py` + `stop-tun.ps1`）**
-   - 独立看门狗采用 **fail-closed（默认拒绝）** 策略：仅当 `.tun_state.json` 存在、合法且代际号严格匹配时才调用 `stop-tun.ps1 --tun-only`；状态缺失/损坏时拒绝执行破坏性操作。清理脚本仅操作已登记归属的进程/适配器，不再按全局映像名强杀进程、不再按 Wintun 描述盲删虚拟网卡、不再无快照强切 DHCP DNS、也不修改未由本项目接管的系统代理。
+   - 独立看门狗采用 **fail-closed（默认拒绝）** 策略：仅当 `.tun_state.json` 存在、合法且代际号严格匹配时才调用 `stop-tun.ps1 --tun-only`；状态缺失/损坏时拒绝执行破坏性操作。当前实验版本的清理脚本仅终止状态文件中明确登记的本实例 `sing-box` PID，对网卡、路由、DNS 与系统代理均只做**只读诊断**（不按全局映像名强杀进程、不禁用或删除任何 Wintun 网卡、不修改路由或 DNS、不改动未接管的系统代理）；且普通权限窗口不再拉起无法接管的独立提权 TUN 实例。
    - 隧道与 TUN 两个开关完全独立；所有路径按文件位置解析，零第三方运行时依赖，不写开机自启。
    - **完整单元测试与故障注入套件**（含真实本地回环 Mock UDP DNS、Mock TCP 服务端、fail-closed 状态校验，以及 PowerShell 7.4 语法与回滚失败保快照模拟测试）。
 
@@ -76,7 +76,7 @@ dns-tunnel-manager/
 ├── config.example.json            # 复制为 config.json 后修改
 ├── requirements.txt               # 仅测试需要 pytest
 ├── launch_gui.bat                 # 启动 GUI（不提权）
-├── launch_gui.vbs                 # 启动 GUI（默认请求管理员权限；加 /normal 不提权）
+├── launch_gui.vbs                 # 启动 GUI（默认普通权限直接启动，不生成临时脚本）
 ├── src/
 │   ├── tunnel_gui.py              # Tkinter 主界面（含优选 Resolver 与代际监控）
 │   ├── socks_aggregator.py        # EWMA 延迟感知 + 熔断隔离 SOCKS5 多路聚合器
@@ -94,8 +94,10 @@ dns-tunnel-manager/
 │       └── stop-tun.ps1           # 管理员权限下清理 TUN
 └── tests/
     ├── conftest.py
-    ├── test_manager.py            # 基础配置 / 探测 / 进程 / 聚合器 / 桥接测试
-    └── test_upgrades.py           # Resolver 测速 / GenerationGuard / EWMA 与熔断测试
+    ├── test_manager.py            # 基础配置 / 端口校验 / 探测 / 进程 / 聚合器 / 桥接测试
+    ├── test_upgrades.py           # Resolver 测速 / GenerationGuard / EWMA 与熔断 / 生命周期测试
+    ├── test_dual_nic.py           # 双网卡配置校验与跨进程持久化 PowerShell 故障注入测试
+    └── test_stop_tun.py           # stop-tun.ps1 行为契约模拟测试
 ```
 
 ## 快速开始
@@ -134,9 +136,7 @@ dns-tunnel-manager/
   "agg_port": 7000,
   "client_base": 7001,
   "default_routes": 4,
-  "http_port": 8080,
-  "server_ip": "203.0.113.10",
-  "fallback_resolver": "1.1.1.1:53"
+  "http_port": 8080
 }
 ```
 
@@ -146,8 +146,8 @@ TUN 配置：把 `src/singbox-tun-global.example.json` 复制为 `src/singbox-tu
 
 ### 4. 启动 GUI
 
-- 双击 `launch_gui.vbs`：默认弹出 UAC 以管理员身份启动，方便随时关闭 TUN；
-- 双击 `launch_gui.bat`：普通权限启动，开启 / 关闭 TUN 时再单独请求管理员权限；
+- 双击 `launch_gui.vbs` 或 `launch_gui.bat`：默认以普通权限启动（仅运行本地 SOCKS5 / HTTP 隧道，不修改系统网络）；
+- 如需测试实验性 TUN 模式，请显式以管理员身份打开终端并运行 `pythonw.exe src\tunnel_gui.py`（普通权限窗口会拒绝拉起独立提权 TUN 实例）；
 - 或者命令行：`cd src && python tunnel_gui.py`
 
 启动后可先点「优选 Resolver」自动测速并应用最快解析器，再选择路数点「启动」。成功后：
@@ -194,7 +194,7 @@ python -m unittest discover -s tests
 
 - 通过接口跃点分离，让默认路由留在主网卡；
 - 把指定的解析器主机路由（`/32`）或内网网段（CIDR）钉到副网卡网关；
-- `-DryRun` 预览所有变更；`apply` 前使用唯一临时文件与非覆盖原子移动保存原始跃点和路由快照，拒绝覆盖已有冲突路由；`rollback` 仅在所有恢复步骤均成功时才删除快照，任一步失败都会保留快照并返回非零退出码（`2`）。
+- `-DryRun` 预览所有变更；`apply` / `rollback` 使用互斥锁文件防并发，保存 `version = 2` 且绑定 `InterfaceGuid` 的快照（区分 `before` / `planned` / `applied`），拒绝覆盖已有冲突路由且禁用实验期动态 IPv6 路由删除；`rollback` 仅恢复实际修改项并做独立回读验证，任一步失败或验证未通过均保留快照并返回退出码 `2`。
 
 它与主程序相互独立，不影响上面的核心功能和测试。
 

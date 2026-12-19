@@ -1,109 +1,72 @@
-# 可选扩展：双网卡双路由分流 / Optional: Dual-NIC Split Routing
+# 双网卡双路由分流（可选扩展 / 实验性）
 
-这个目录是 `dns-tunnel-manager` 的**可选**扩展，和主程序相互独立：主程序不依赖它，它也不依赖主程序。
+> **实验状态说明**：本脚本目前处于 **Experimental / Alpha** 阶段，已在 Linux PowerShell 7.4 下通过语法检查与跨进程持久化状态模拟故障注入测试，**尚未在真实 Windows 10/11（Windows PowerShell 5.1 / PowerShell 7）主机上完成实机验证**。请先在可恢复快照的测试环境中运行 `-Action status` 和 `-Action apply -DryRun`。
 
-This directory is an **optional** add-on for `dns-tunnel-manager`. It is independent of the main application: neither depends on the other.
+适用于同时连接两张网卡的 Windows 工作站（例如主网卡接外网上行，副网卡接内部局域网）且希望：
 
----
+- 默认路由留在**主网卡**（不被副网卡抢走）；
+- 只有明确指定的解析器主机路由（`/32`）或内网网段（CIDR）走**副网卡网关**。
 
-## 中文说明
+本目录与仓库主程序完全独立，不影响主程序的使用和测试。
 
-### 适用场景
+### 设计要点
 
-一台 Windows 工作站**同时**连接两个网络，例如：
+1. **接口跃点分离**：给副网卡设较大的接口跃点（默认 `9000`），可选给主网卡设较小的跃点，使主网卡在默认路由竞争中胜出。
+2. **精确分流（Pinned Routes）**：把配置里列出的主机（`/32`）或子网（CIDR）路由钉到副网卡网关并设较低路由跃点；若前缀已存在冲突路由，`apply` 会直接中止，拒绝静默覆盖。
+3. **动态 IPv6 路由保持禁用**：当前实验版本明确禁用 `remove_secondary_ipv6_default_route`（设为 `true` 会直接报错中止），直到在真实 Windows 主机上验证完 RA / DHCPv6 恢复语义。
+4. **互斥锁与 `version = 2` GUID 快照**：`apply` / `rollback` 均使用互斥锁文件 `.dual_nic_router.lock` 防止并发执行；改动前通过唯一临时文件和非覆盖原子移动保存双网卡的 `InterfaceGuid` 与原始 IPv4 跃点配置（区分 `before` / `planned` / `applied`）。
+5. **可验证回滚与防盲覆**：`rollback` 严格校验快照 `version = 2`，按 `InterfaceGuid` 定位网卡，跳过 `apply` 未修改的接口，拒绝盲目覆盖被外部修改过的跃点值，区分路由查询的 `ABSENT` 与 `UNKNOWN`，并在回滚末尾执行独立的回读验证（`Test-RestoredState`）。只有所有步骤成功且回读验证通过才会删除快照；否则保留 `dual_nic_state.json` 并返回退出码 `2`。
 
-- 主网卡（如 `Wi-Fi`）：外网上行，负责日常上网；
-- 副网卡（如 `Ethernet`）：内部局域网（企业内网、实验室网络等），只能访问特定解析器或网段。
-
-问题在于：Windows 按「总跃点 = 路由跃点 + 接口跃点」选择默认路由，有线网卡的自动跃点通常比 Wi-Fi 低。插上网线后，副网卡可能**抢走默认路由**，把所有流量送进内部网络，导致整机无法正常上网。
-
-### 设计
-
-```
-                 ┌──────────────────────────────────────┐
-                 │          多宿主 Windows 工作站          │
-                 │                                      │
-  外网上行 ──────┤  Wi-Fi (primary)     接口跃点 10        │
-                 │     └─ 0.0.0.0/0 默认路由              │
-                 │                                      │
-  内部局域网 ────┤  Ethernet (secondary) 接口跃点 9000     │
-                 │     ├─ 203.0.113.53/32  钉住的解析器    │
-                 │     └─ 198.51.100.0/24  钉住的内网网段   │
-                 └──────────────────────────────────────┘
-```
-
-1. **接口跃点分离**：把副网卡接口跃点调高（默认 `9000`），可选把主网卡调低，保证默认路由留在主网卡。
-2. **钉住路由（pinned routes）**：把配置里的解析器主机路由（`/32`）或内网网段（CIDR）以低路由跃点指向副网卡网关；最长前缀匹配会让这些目标优先走副网卡。
-3. **可选 IPv6 处理**：副网卡如果学到了 IPv6 默认路由 `::/0`，可选择移除，避免 AAAA 流量走进内部网络。
-4. **Dry-run 预览**：`-DryRun` 只打印计划中的跃点和路由变更，不修改路由表、不写状态文件，也不需要管理员权限。
-5. **原子状态备份 + 失败保快照回滚**：`apply` 在任何修改之前，要求完整采集主/副两张网卡的 IPv4 跃点快照，使用唯一 GUID 临时文件与非覆盖原子移动写入同目录的 `dual_nic_state.json`；若检测到已有冲突路由则直接中止，不静默覆盖。`rollback` 先校验快照版本（`version=1`）和必需字段，再逐项恢复；**仅当全部恢复步骤均成功时才删除快照，任一步失败都会保留快照并退出码 `2`**。
-6. **防止覆盖原始快照**：如果快照已存在，再次 `apply` 会直接拒绝，避免把「已应用后的状态」当成原始状态保存；请先 `rollback`。
-
-### 使用
+### 使用方法
 
 ```powershell
 cd extras\dual-nic
 copy dual_nic_config.example.json dual_nic_config.json
-# 编辑 dual_nic_config.json：改成你的网卡名、副网卡网关和要钉住的地址/网段
+# 编辑 dual_nic_config.json：填主副网卡名、副网卡网关（留空自动探测）、要钉到副网卡的前缀
 
-# 查看当前状态（不需要管理员）
 powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action status
-
-# 预览将要做的修改
 powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action apply -DryRun
-
-# 应用（需要管理员 PowerShell）
-powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action apply
-
-# 一键回滚（需要管理员 PowerShell）
-powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action rollback
+powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action apply      # 需要管理员权限
+powershell -ExecutionPolicy Bypass -File .\dual_nic_router.ps1 -Action rollback   # 需要管理员权限
 ```
 
-用 `-ConfigPath <path>` 可以指定其它配置文件。
+可用 `-ConfigPath <路径>` 指定其它配置文件。
 
-### 配置项
+### 配置字段
 
-| 键 | 说明 |
+| 字段 | 说明 |
 | --- | --- |
-| `primary_adapter` | 主网卡名称（默认路由应留在这里），如 `Wi-Fi` |
-| `secondary_adapter` | 副网卡名称（内部网络），如 `Ethernet` |
-| `primary_metric` | 主网卡接口跃点；留空则不修改 |
+| `primary_adapter` | 主网卡名（通过 `Get-NetAdapter` 查看），例如 `Wi-Fi` |
+| `secondary_adapter` | 副网卡名，例如 `Ethernet` |
+| `primary_metric` | 主网卡接口跃点；留空 / `null` 表示不改动（`rollback` 也不会触碰主网卡） |
 | `secondary_metric` | 副网卡接口跃点，默认 `9000` |
-| `secondary_gateway` | 副网卡网关；留空则自动读取副网卡的默认网关 |
-| `route_metric` | 钉住路由的路由跃点，默认 `1` |
-| `pinned_prefixes` | 要钉到副网卡的 IPv4 地址或 CIDR 列表，单个地址自动视为 `/32` |
-| `remove_secondary_ipv6_default_route` | 是否移除副网卡上的 IPv6 默认路由，默认 `false` |
+| `secondary_gateway` | 副网卡网关；留空时自动从副网卡当前默认路由探测 |
+| `route_metric` | 钉死路由的路由跃点，默认 `1` |
+| `pinned_prefixes` | 要钉到副网卡的 IPv4 地址或网段列表；不带掩码按 `/32` 处理 |
+| `remove_secondary_ipv6_default_route` | 当前实验版本必须为 `false`（设为 `true` 将拒绝执行） |
 
-示例配置只使用 RFC 5737 文档保留地址（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）。`dual_nic_config.json` 和 `dual_nic_state.json` 已加入 `.gitignore`。
-
-### 注意
-
-- 钉住路由写入持久存储（`PersistentStore`），重启后仍保留；回滚会一并删除。
-- 副网卡上的 IPv6 默认路由如果被路由器的 RA 广播重新下发，可能会再次出现。
-- 为避免破坏已有路由或动态 DHCP/RA 路由语义，当前实验版默认**拒绝覆盖已有冲突路由**，并**禁用自动删除动态 IPv6 默认路由**（`remove_secondary_ipv6_default_route` 必须为 JSON 布尔值 `false`）。
-- 脚本已通过 Linux PowerShell 7.4 语法检查与回滚故障注入模拟测试，但**尚未在真实 Windows 10/11 主机上实机验证**；首次使用前请先在可恢复环境中运行 `-Action status` 和 `-Action apply -DryRun`。
+示例配置只使用 RFC 5737 文档保留地址段（`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）。`dual_nic_config.json`、`dual_nic_state.json` 与 `.dual_nic_router.lock` 已加入 `.gitignore`。
 
 ---
 
-## English
+## Dual-NIC Split Routing (Optional Extra / Experimental)
 
-### Use case
+> **Experimental Status**: This script is **Experimental / Alpha**. It has passed PowerShell 7.4 syntax validation and persistent-state cross-process mock fault-injection tests on Linux, and **has not yet been verified on real Windows 10/11 (Windows PowerShell 5.1 / PowerShell 7) hosts**. Run `-Action status` and `-Action apply -DryRun` in a snapshot-backed test environment first.
 
-A Windows workstation is connected to **two networks at the same time**, for example:
+For multi-homed Windows workstations with a primary adapter connected to an external uplink and a secondary adapter connected to an internal LAN, when you want:
 
-- primary adapter (e.g. `Wi-Fi`): the external uplink used for normal Internet access;
-- secondary adapter (e.g. `Ethernet`): an internal LAN (corporate intranet, lab network, ...) that only reaches specific resolvers or subnets.
+- the default route to stay on the **primary adapter**;
+- only explicitly listed resolver host routes (`/32`) or internal subnets (CIDR) to use the **secondary adapter's gateway**.
 
-Windows selects the default route by *total metric = route metric + interface metric*, and a wired adapter usually has a lower automatic metric than Wi-Fi. Plugging in the cable can therefore let the secondary adapter **take over the default route** and send all traffic into the internal network, breaking general connectivity.
+This folder is standalone and does not affect the main manager or its core tests.
 
 ### Design
 
-1. **Interface metric separation**: raise the secondary adapter's interface metric (default `9000`) and optionally lower the primary adapter's, so the default route stays on the primary adapter.
-2. **Pinned routes**: send the configured resolver host routes (`/32`) or internal subnets (CIDR) to the secondary adapter's gateway with a low route metric; longest-prefix match then prefers the secondary adapter for those destinations.
-3. **Optional IPv6 handling**: if the secondary adapter learned an IPv6 default route (`::/0`), it can be removed so AAAA traffic does not drift into the internal network.
-4. **Dry-run preview**: `-DryRun` prints the planned metric and route changes without touching the routing table or writing state, and does not require administrator rights.
-5. **Atomic state backup + one-click rollback**: before changing anything, `apply` saves the original interface metric settings (including whether automatic metric was enabled), routes it is about to replace, and IPv6 default routes it is about to remove into `dual_nic_state.json` next to the script (written to a temp file, then moved into place). `rollback` reads the snapshot, removes the pinned routes added by the script, restores replaced routes, removed IPv6 default routes and the original metric settings, then deletes the snapshot.
-6. **Snapshot protection**: if a snapshot already exists, `apply` refuses to run so the original settings are never overwritten by an already-applied state. Run `rollback` first.
+1. **Interface metric separation**: raise the secondary adapter's interface metric (default `9000`) and optionally set the primary adapter's metric so the primary keeps the lowest-metric default route.
+2. **Pinned routes**: add configured IPv4 host (`/32`) or subnet (CIDR) routes via the secondary gateway with a low route metric. If a conflicting pre-existing route is present for any prefix, `apply` aborts instead of overwriting it.
+3. **Dynamic IPv6 route removal disabled**: `remove_secondary_ipv6_default_route` is explicitly disabled in this experimental release (setting it to `true` aborts) until real Windows RA/DHCPv6 restoration semantics are verified.
+4. **Operation lockfile & `version = 2` GUID-verified snapshot**: `apply` and `rollback` acquire an exclusive lockfile (`.dual_nic_router.lock`). Before making changes, `apply` writes a `version = 2` snapshot (`dual_nic_state.json`) recording distinct `InterfaceGuid` values and `before` / `planned` / `applied` state via a non-overwriting atomic move.
+5. **Verified rollback & external-change protection**: `rollback` validates schema `version = 2`, resolves adapters strictly by `InterfaceGuid`, skips interfaces never modified by `apply`, refuses to blindly overwrite externally modified metrics, distinguishes `ABSENT` from `UNKNOWN` query failures, and runs an independent post-rollback verification pass (`Test-RestoredState`). The snapshot is removed ONLY when all steps succeed and verification passes; otherwise `dual_nic_state.json` is preserved and the script exits with code `2`.
 
 ### Usage
 
@@ -126,17 +89,16 @@ Use `-ConfigPath <path>` to point at a different config file.
 | --- | --- |
 | `primary_adapter` | Adapter that should keep the default route, e.g. `Wi-Fi` |
 | `secondary_adapter` | Adapter connected to the internal network, e.g. `Ethernet` |
-| `primary_metric` | Interface metric for the primary adapter; empty = unchanged |
+| `primary_metric` | Interface metric for the primary adapter; `null` / empty = unchanged (skipped on rollback) |
 | `secondary_metric` | Interface metric for the secondary adapter, default `9000` |
 | `secondary_gateway` | Secondary gateway; empty = auto-detect from the secondary adapter's default route |
 | `route_metric` | Route metric of pinned routes, default `1` |
 | `pinned_prefixes` | IPv4 addresses or CIDRs to pin to the secondary adapter; a bare address means `/32` |
-| `remove_secondary_ipv6_default_route` | Remove the IPv6 default route on the secondary adapter, default `false` |
+| `remove_secondary_ipv6_default_route` | Must be `false` in this experimental release (`true` is rejected) |
 
-The example config only uses RFC 5737 documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`). `dual_nic_config.json` and `dual_nic_state.json` are git-ignored.
+The example config only uses RFC 5737 documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`). `dual_nic_config.json`, `dual_nic_state.json`, and `.dual_nic_router.lock` are git-ignored.
 
 ### Notes
 
-- Pinned routes are stored persistently (`PersistentStore`) and survive reboots; rollback removes them.
-- A removed IPv6 default route on the secondary adapter may come back if the router re-advertises it (Router Advertisement).
-- If a pinned prefix already had a route via another adapter, `apply` saves and removes it first, and `rollback` restores it.
+- Pinned routes are written to `PersistentStore` and queried across both `PersistentStore` and `ActiveStore` during rollback and post-rollback verification; real Windows reboot persistence and recovery behavior still require Windows host verification.
+- If a pinned prefix already has a conflicting route via another adapter, `apply` refuses to modify it and exits non-zero.

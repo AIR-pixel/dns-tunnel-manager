@@ -1,6 +1,6 @@
 # DNS Tunnel Manager (Experimental / Alpha)
 
-> **Experimental Status**: This project is currently **Experimental / Alpha** and is not yet recommended as a Stable release for elevated network modifications on production or remote-managed hosts. All pure-Python loopback/mock unit tests and Linux PowerShell 7.4 syntax + fault-injection mock tests pass, while **real Windows 10/11 (Windows PowerShell 5.1 / PowerShell 7) host verification is still pending**.
+> **Experimental Status**: This project is currently **Experimental / Alpha** and is not yet recommended as a Stable release for elevated network modifications on production or remote-managed hosts. All pure-Python loopback/mock unit tests and Linux PowerShell 7.4 syntax + persistent-state fault-injection mock tests pass, while **real Windows 10/11 (Windows PowerShell 5.1 / PowerShell 7) host verification is still pending**.
 
 A Windows runtime and client manager for DNS tunnels, designed to work with external binaries ([Slipstream](https://github.com/EndPositive/slipstream) and optionally `sing-box.exe`). The Python runtime requires **zero third-party Python packages** (100% Python 3.8+ standard library) and connects **Concurrent Resolver Auto-Bench → EWMA Latency-Aware Multi-Route Aggregation (with Circuit-Breaker Quarantine) → 3-Layer Health Probing & Generation-Guarded Self-Healing → Fail-Closed TUN State Guard**.
 
@@ -37,7 +37,7 @@ flowchart LR
 
     GUI["tunnel_gui.py<br/>Tkinter control plane"]
     MON["3. 3-Layer Probe & Generation Guard<br/>probes.py + GenerationGuard"]
-    GUARD["4. TUN Cleanup Guard<br/>tun_guard.py + stop-tun.ps1"]
+    GUARD["4. TUN State Guard<br/>tun_guard.py + stop-tun.ps1"]
 
     GUI -->|"Bench / Start / Stop / Rebuild"| BENCH
     GUI --> C1
@@ -45,7 +45,7 @@ flowchart LR
     GUI --> TUN
     MON -->|"3-layer + parallel per-route<br/>Generation-checked recovery"| AGG
     MON -->|"3 consecutive failures → rebuild"| GUI
-    GUARD -->|"Generation-checked cleanup<br/>adapter / routes / DNS"| TUN
+    GUARD -->|"Generation & PID checked stop<br/>owned process + read-only diagnostics"| TUN
 ```
 
 ## Key Capabilities
@@ -58,13 +58,14 @@ flowchart LR
    - Exposes a single SOCKS5 entry point on `127.0.0.1:7000` and routes new connections by **EWMA latency-aware least-connections** (`score = (active + 1) * ewma_latency_ms`) measured from real first-byte round-trip times, sending proportionally more traffic to faster routes.
    - **Circuit-breaker quarantine**: after `failure_threshold` consecutive dial failures (default 3), an upstream is quarantined for `cooldown_sec` (default 15 s) and immediately skipped for new connections. Once cooldown expires, a single **half-open probe** is allowed so recovered routes rejoin cleanly without thundering herds.
 3. **3-Layer Health Probing & Generation-Guarded Self-Healing (`probes.py` + `GenerationGuard`)**
-   - **3-layer probe**: local port listening → SOCKS5 handshake (`05 00`) → real HTTP request through the tunnel, eliminating false positives when a port is open but the tunnel is stalled.
-   - **Parallel per-route probing**: bypasses the aggregator to inspect each route directly by first-byte latency so stalled routes cannot hide behind healthy ones.
-   - **Tiered auto-recovery + `GenerationGuard`**: distinguishes timeouts, slow responses (≥ 2500 ms), and stalled routes, rebuilding only after 3 consecutive failures. Every start/stop/rebuild advances a thread-safe monotonic generation counter so stale background probes or callbacks from generation `N` can never kill or overwrite generation `N+1`.
-4. **Generation-Guarded TUN Cleanup & Portability (`tun_guard.py` + `stop-tun.ps1`)**
-   - If `sing-box` TUN exits abnormally or is force-killed, the watchdog verifies the current TUN generation token before running `stop-tun.ps1 --tun-only`, cleaning up leftover Wintun adapters, routes, and DNS without racing against a freshly restarted TUN instance.
+   - **3-layer probe**: local port listening → SOCKS5 handshake (`05 00`) → real HTTP request through the tunnel, reducing false positives when a port is open but the tunnel is stalled.
+   - **Parallel per-route probing**: bypasses the aggregator to inspect each route directly by first-byte latency so stalled routes do not hide behind healthy ones.
+   - **Tiered auto-recovery + `GenerationGuard`**: distinguishes timeouts, slow responses (≥ 2500 ms), and stalled routes, rebuilding only after 3 consecutive failures. Every start/stop/rebuild advances a thread-safe monotonic generation counter so stale background probes or callbacks from generation `N` are discarded when generation `N+1` is active, significantly reducing cross-generation race conditions during rapid stop/restart cycles.
+4. **Fail-Closed TUN State Guard & Read-Only Network Diagnostics (`tun_guard.py` + `stop-tun.ps1`)**
+   - The watchdog uses a **fail-closed** contract: it only invokes `stop-tun.ps1 --tun-only` when `.tun_state.json` exists, passes strict schema/version checks, and matches the expected generation token.
+   - In this experimental release, `stop-tun.ps1` only stops the `sing-box` PID explicitly registered in `.tun_state.json`; all adapter, route, DNS, and system-proxy checks are **strictly read-only** (no global kill by image name/port, no automatic Wintun adapter disabling, no un-snapshotted DHCP DNS resets, and no unmanaged system proxy changes). Standard non-elevated GUI sessions refuse to spawn unmanaged detached elevated TUN instances.
    - Independent tunnel and TUN toggles, zero third-party runtime dependencies, fully relative path resolution, no auto-start entries.
-   - **41 unit tests** (including live loopback mock UDP DNS and mock TCP servers) covering all core components.
+   - **Comprehensive unit & fault-injection test suite** (covering loopback mock UDP DNS, loopback mock TCP upstreams, fail-closed state validation, and PowerShell 7.4 persistent-state behavioral mock tests).
 
 ## Layout
 
@@ -76,26 +77,29 @@ dns-tunnel-manager/
 ├── config.example.json            # Copy to config.json and customize
 ├── requirements.txt               # pytest only (for tests)
 ├── launch_gui.bat                 # Launch GUI (standard privileges)
-├── launch_gui.vbs                 # Launch GUI (elevated by default; /normal for standard)
+├── launch_gui.vbs                 # Launch GUI (standard privileges, no temp scripts)
 ├── src/
 │   ├── tunnel_gui.py              # Tkinter GUI (Resolver bench + generation-guarded monitor)
 │   ├── socks_aggregator.py        # EWMA latency-aware + circuit-breaker SOCKS5 aggregator
 │   ├── http_bridge.py             # SOCKS5-to-HTTP proxy bridge
-│   ├── tun_guard.py               # Generation-guarded TUN watchdog & cleanup
+│   ├── tun_guard.py               # Fail-closed generation-guarded TUN watchdog
 │   ├── singbox-tun-global.example.json
 │   ├── gui_core/
-│   │   ├── config.py              # Shared constants and config loader
+│   │   ├── config.py              # Shared constants, config loader & port cross-validation
 │   │   ├── resolver_bench.py      # Pure-stdlib RFC 1035/EDNS0 resolver benchmarker
 │   │   ├── probes.py              # Port / SOCKS5 / egress / parallel per-route probes
-│   │   ├── proc.py                # Process launch, listing, and leftover sweeping
+│   │   ├── proc.py                # Owned process helpers & read-only diagnostics
 │   │   ├── tunnel.py              # Multi-route tunnel lifecycle & GenerationGuard
-│   │   └── tun.py                 # TUN global mode & generation sync
+│   │   └── tun.py                 # Experimental admin-only TUN lifecycle
 │   └── scripts/
-│       └── stop-tun.ps1           # Elevated TUN cleanup script
+│       └── stop-tun.ps1           # Ownership-verified TUN PID stop & read-only diagnostics
+├── extras/dual-nic/               # Optional experimental dual-NIC split-routing script
 └── tests/
     ├── conftest.py
-    ├── test_manager.py            # Core config / probe / proc / aggregator / bridge tests
-    └── test_upgrades.py           # Resolver bench / GenerationGuard / EWMA & circuit-breaker tests
+    ├── test_manager.py            # Config / port validation / probes / proc / aggregator / bridge
+    ├── test_upgrades.py           # Resolver bench / GenerationGuard / EWMA & circuit breaker / lifecycle
+    ├── test_dual_nic.py           # Dual-NIC config & persistent-state PowerShell fault injection
+    └── test_stop_tun.py           # stop-tun.ps1 PowerShell behavioral contract tests
 ```
 
 ## Quick Start
@@ -103,60 +107,50 @@ dns-tunnel-manager/
 ### 1. Prerequisites
 
 - Windows 10 / 11
-- Python 3.8+ with **tcl/tk and IDLE** enabled (stdlib `tkinter`)
-- **Zero third-party Python packages** are required at runtime
+- Python 3.8+ with **tcl/tk and IDLE** enabled (the GUI uses stdlib `tkinter`)
+- No third-party Python packages are required to run the manager
 
-### 2. Obtain tunnel binaries
+### 2. Obtain the tunnel client binary
 
-No third-party binaries are bundled. Download `slipstream-client.exe` for Windows from upstream releases:
+This repository ships **no executables**. Download `slipstream-client.exe` for Windows from upstream:
 
 - Slipstream: <https://github.com/EndPositive/slipstream/releases>
 
-Place `slipstream-client.exe` and your server's `slipstream-cert.pem` under `src/` (or `src/bin/`).
-For optional TUN global mode, download `sing-box.exe` from [sing-box Releases](https://github.com/SagerNet/sing-box/releases) into `src/_tun/` or `src/bin/`.
+Place `slipstream-client.exe` and your server's `slipstream-cert.pem` inside `src/` (or `src/bin/`).
+
+For optional experimental TUN mode, also download `sing-box.exe` from [sing-box Releases](https://github.com/SagerNet/sing-box/releases) and place it in `src/_tun/` or `src/bin/`.
+
+> `socks_aggregator.py`, `http_bridge.py`, and `resolver_bench.py` are transport-agnostic and work with any DNS tunnel client that exposes local SOCKS5 ports (such as [dnstt](https://www.bamsoftware.com/software/dnstt/)); the GUI currently invokes Slipstream CLI flags.
 
 ### 3. Configure
 
-Copy `config.example.json` to `config.json` at the repository root and fill in your tunnel domain and resolver. For TUN mode, copy `src/singbox-tun-global.example.json` to `src/singbox-tun-global.json` and replace `203.0.113.10/32` in `route_exclude_address` with your actual server/resolver IP.
+Copy `config.example.json` to `config.json` at the repository root and set your tunnel domain and resolver. Keys starting with `_` are ignored, and `DNS_TUNNEL_MANAGER_CONFIG` can point to an alternate config file.
 
-### 4. Run GUI or standalone CLI tools
+For experimental TUN mode, copy `src/singbox-tun-global.example.json` to `src/singbox-tun-global.json` and replace `203.0.113.10/32` in `route_exclude_address` with your actual server or resolver IP (the manager will never fall back to the example file).
 
-```bat
-# Benchmark & select the fastest EDNS0-capable DNS resolver
-python -m src.gui_core.resolver_bench --domain example.com --qtype TXT --attempts 3
-python src/gui_core/resolver_bench.py --resolvers 8.8.8.8,1.1.1.1,9.9.9.9 --json
+### 4. Launch
 
-# Standalone aggregator, HTTP bridge, and TUN watchdog
-cd src
-python socks_aggregator.py --upstreams 7001-7004 --listen 7000 --failure-threshold 3 --cooldown 15 --stats
-python http_bridge.py --listen 8080 --socks 7000
-python tun_guard.py --watch-name sing-box --generation 1
-```
+- Double-click `launch_gui.vbs` or `launch_gui.bat` to start with standard privileges (local SOCKS5 `127.0.0.1:7000` and HTTP `127.0.0.1:8080`, no system network changes).
+- To test experimental TUN mode, explicitly launch `pythonw.exe src\tunnel_gui.py` from an elevated Administrator terminal.
 
 ## Running Tests
 
 ```bat
 pip install -r requirements.txt
 python -m pytest -q
-# Or stdlib unittest:
+# or pure stdlib unittest:
 python -m unittest discover -s tests
 ```
 
-All pure-Python unit tests run cross-platform without Windows or external tunnel binaries; when `pwsh` is installed, PowerShell syntax and dual-NIC rollback fault-injection mock tests also run automatically.
+All pure-Python tests run cross-platform without Windows or external binaries. When PowerShell 7 (`pwsh`) is available, syntax validation and persistent-state behavioral mock tests for `dual_nic_router.ps1` and `stop-tun.ps1` run automatically as well.
 
-## Optional Add-on: Dual-NIC Split Routing (`extras/dual-nic/`)
+## Optional Extra: Dual-NIC Split Routing (`extras/dual-nic/`)
 
-When a Windows workstation is connected to two networks at once (for example a primary adapter on the external uplink and a secondary adapter on an internal LAN), the secondary adapter may take over the default route. The optional add-on [`extras/dual-nic/`](extras/dual-nic/README.md) ships a standalone PowerShell script that:
-
-- separates interface metrics so the default route stays on the primary adapter;
-- pins selected resolver host routes (`/32`) or internal subnets (CIDR) to the secondary adapter's gateway;
-- previews every change with `-DryRun`, atomically snapshots the original metrics and routes before `apply`, and restores them with one `rollback`.
-
-It is independent of the main application and does not affect the core features or tests above.
+For multi-homed Windows workstations connected to an external uplink on a primary adapter and an internal LAN on a secondary adapter, see [`extras/dual-nic/README.md`](extras/dual-nic/README.md). It is independent of the core manager, uses an exclusive lockfile and `version = 2` GUID-verified snapshots (`before` / `planned` / `applied`), keeps dynamic IPv6 default route removal disabled in this experimental release, and preserves the snapshot on any rollback or post-rollback verification failure.
 
 ## Disclaimer
 
-This project is a client management tool intended solely for network transport research, education, and testing on networks you own or are explicitly authorized to use. Comply with all applicable local laws and network terms of service. Users assume full responsibility for how they use this software.
+This project is a client management tool for network transport research, education, and testing on networks you own or are authorized to use. Comply with applicable laws and network terms of service. Users bear full responsibility for their use of this software.
 
 ## License
 

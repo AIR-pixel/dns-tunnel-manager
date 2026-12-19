@@ -15,6 +15,11 @@ import threading
 import time
 import unittest
 
+os.environ.setdefault(
+    "DNS_TUNNEL_MANAGER_CONFIG",
+    os.path.join(tempfile.gettempdir(), "dns_tunnel_manager_test_nonexistent_config.json"),
+)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 if SRC not in sys.path:
@@ -232,12 +237,18 @@ class GenerationGuardTests(unittest.TestCase):
         stopped = []
 
         class FakeProc:
+            def __init__(self):
+                self._exited = False
             def terminate(self):
                 stopped.append("term")
+                self._exited = True
             def wait(self, timeout=2):
                 pass
             def kill(self):
                 stopped.append("kill")
+                self._exited = True
+            def poll(self):
+                return 0 if self._exited else None
 
         tun.clients = [(7001, FakeProc())]
         g2 = tun.guard.next_generation()
@@ -290,14 +301,14 @@ class GenerationGuardTests(unittest.TestCase):
 
             # 代际 1 的旧看门狗不得清理代际 2 的 TUN
             ran = tun_guard.guarded_cleanup(1, state_path=state_path,
-                                            cleanup_fn=lambda: cleaned.append(1))
+                                            cleanup_fn=lambda: cleaned.append(1) or True)
             self.assertFalse(ran)
             self.assertEqual(cleaned, [])
             self.assertEqual(tun_guard.read_tun_generation(state_path), 2)
 
-            # 代际 2 的当前看门狗正常清理
+            # 代际 2 的当前看门狗正常清理（显式返回 True）
             ran2 = tun_guard.guarded_cleanup(2, state_path=state_path,
-                                             cleanup_fn=lambda: cleaned.append(2))
+                                             cleanup_fn=lambda: cleaned.append(2) or True)
             self.assertTrue(ran2)
             self.assertEqual(cleaned, [2])
             self.assertFalse(os.path.exists(state_path))
@@ -585,6 +596,123 @@ class FailClosedAndLifecycleTests(unittest.TestCase):
         p.rc = 0
         self.assertFalse(t.running())
         self.assertFalse(t.has_live_children())
+
+
+    def test_tun_guard_rejects_none_cleanup_return_and_bad_schema(self):
+        with tempfile.TemporaryDirectory() as d:
+            state_path = os.path.join(d, ".tun_state.json")
+            tun_guard.write_tun_generation(4, state_path=state_path, pid=4321)
+            # cleanup_fn 返回 None 不得当作成功，状态文件必须保留
+            self.assertFalse(tun_guard.guarded_cleanup(4, state_path=state_path, cleanup_fn=lambda: None))
+            self.assertTrue(os.path.isfile(state_path))
+
+            # 严格 schema 校验：拒绝缺失 version、错误 version、bool/float/负数 generation、非 dict
+            bad_payloads = [
+                '[]',
+                '{"generation": 1}',
+                '{"version": 99, "generation": 1}',
+                '{"version": true, "generation": 1}',
+                '{"version": 1, "generation": true}',
+                '{"version": 1, "generation": 1.9}',
+                '{"version": 1, "generation": 0}',
+                '{"version": 1, "generation": -2}',
+                '{"version": 1, "generation": 1, "pid": false}',
+                '{"version": 1, "generation": 1, "pid": 1.5}',
+            ]
+            for idx, payload in enumerate(bad_payloads):
+                p = os.path.join(d, "bad_%d.json" % idx)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                self.assertIsNone(tun_guard.read_tun_state(p), "should reject: %s" % payload)
+                self.assertFalse(tun_guard.should_cleanup_for_generation(1, state_path=p))
+
+    def test_tun_guard_propagates_state_remove_failure(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            state_path = os.path.join(d, ".tun_state.json")
+            tun_guard.write_tun_generation(5, state_path=state_path, pid=5555)
+            with mock.patch("tun_guard.os.remove", side_effect=OSError("locked")):
+                self.assertFalse(tun_guard.guarded_cleanup(
+                    5, state_path=state_path, cleanup_fn=lambda: True))
+            self.assertTrue(os.path.isfile(state_path))
+
+    def test_tunnel_stop_retains_unconfirmed_children(self):
+        class StubbornProc:
+            def __init__(self, exit_on_kill=False):
+                self.rc = None
+                self.exit_on_kill = exit_on_kill
+            def terminate(self):
+                pass
+            def kill(self):
+                if self.exit_on_kill:
+                    self.rc = -9
+            def wait(self, timeout=None):
+                return self.rc
+            def poll(self):
+                return self.rc
+
+        t = tunnelmod.Tunnel(lambda m: None)
+        stubborn = StubbornProc(exit_on_kill=False)
+        normal = StubbornProc(exit_on_kill=True)
+        t.clients = [(7001, stubborn), (7002, normal)]
+        t.agg = normal
+        ok, _msg = t.stop(quiet=True)
+        self.assertFalse(ok)
+        self.assertEqual(len(t.clients), 1)
+        self.assertIs(t.clients[0][1], stubborn)
+        self.assertIsNone(t.agg)
+
+        # 一旦进程确认退出，再次 stop 才会清空句柄并返回 True
+        stubborn.rc = 0
+        ok2, _msg2 = t.stop(quiet=True)
+        self.assertTrue(ok2)
+        self.assertEqual(t.clients, [])
+
+    def test_tun_refuses_non_admin_and_preserves_pid_state_on_stop(self):
+        from unittest import mock
+        from gui_core import tun as tunmod
+        from gui_core.proc import ResourceState
+
+        with tempfile.TemporaryDirectory() as d:
+            state_path = os.path.join(d, ".tun_state.json")
+            t = tunmod.Tun(lambda m: None, state_path=state_path)
+
+            # 1. 非管理员启动直接拒绝且不写状态文件
+            with mock.patch.object(tunmod, "is_admin", return_value=False):
+                ok, msg = t.on()
+                self.assertFalse(ok)
+                self.assertIn("普通权限", msg)
+                self.assertFalse(os.path.exists(state_path))
+
+            # 2. 管理员关闭：不得在调用 stop-tun.ps1 前覆盖抹掉 pid
+            class FakeProc:
+                def __init__(self, pid):
+                    self.pid = pid
+                    self.rc = None
+                def terminate(self):
+                    self.rc = 0
+                def wait(self, timeout=None):
+                    return self.rc
+                def kill(self):
+                    self.rc = -9
+                def poll(self):
+                    return self.rc
+
+            tun_guard.write_tun_generation(1, state_path=state_path, pid=8888)
+            t.proc = FakeProc(8888)
+            seen_state_during_cleanup = []
+
+            def fake_run_stop_tun(**kw):
+                st = tun_guard.read_tun_state(kw.get("state_path"))
+                seen_state_during_cleanup.append(st)
+                return True
+
+            with mock.patch.object(tunmod, "is_admin", return_value=True),                  mock.patch.object(tunmod, "run_stop_tun", side_effect=fake_run_stop_tun),                  mock.patch.object(tunmod, "pids_by_image_state", return_value=(ResourceState.ABSENT, [])):
+                ok, _msg = t.off_elevated()
+                self.assertTrue(ok)
+                self.assertEqual(len(seen_state_during_cleanup), 1)
+                self.assertEqual(seen_state_during_cleanup[0]["pid"], 8888)
+                self.assertFalse(os.path.exists(state_path))
 
 
 if __name__ == "__main__":
