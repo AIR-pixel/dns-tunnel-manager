@@ -209,7 +209,8 @@ python -m unittest discover -s tests
 
 ## 致谢
 
-感谢 [@NovaJuly](https://github.com/NovaJuly) 协助完成部分测试工作。
+- 感谢 [@NovaJuly](https://github.com/NovaJuly) 协助完成部分测试工作。
+- 感谢 [@2708104313](https://github.com/2708104313) 提供部分资源支持。
 
 ## 许可证
 

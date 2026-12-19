@@ -155,7 +155,8 @@ This project is a client management tool for network transport research, educati
 
 ## Acknowledgments
 
-Thanks to [@NovaJuly](https://github.com/NovaJuly) for helping with testing.
+- Thanks to [@NovaJuly](https://github.com/NovaJuly) for helping with testing.
+- Thanks to [@2708104313](https://github.com/2708104313) for providing resource support.
 
 ## License
 
