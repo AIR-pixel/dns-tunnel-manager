@@ -56,7 +56,11 @@ class App:
         self._wake_mon = threading.Event()
         self._mon_thread = None
         self._mon_stop = None
+        self._mon_lock = threading.Lock()
+        self._want_monitor = False
+        self._op_lock = threading.Lock()
         self._workers = set()
+        self._op_workers = set()
         self._workers_lock = threading.Lock()
 
         self.auto_heal = tk.BooleanVar(value=True)
@@ -68,6 +72,7 @@ class App:
         self._bench_busy = False
         self._tun_busy = False
         self._closing = False
+        self._closing_ev = threading.Event()
         self._destroyed = False
         # 保存 (ResourceState, Ownership)，不把 UNKNOWN 折叠为 False。
         self._tun_state = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
@@ -86,17 +91,20 @@ class App:
             self.log("[WARN] " + w)
         root.after(400, self._check_leftovers)
 
-    def _spawn_worker(self, target, daemon=True):
+    def _spawn_worker(self, target, daemon=True, track_for_shutdown=False):
         def wrapped():
             me = threading.current_thread()
-            with self._workers_lock:
-                self._workers.add(me)
             try:
                 target()
             finally:
                 with self._workers_lock:
                     self._workers.discard(me)
+                    self._op_workers.discard(me)
         t = threading.Thread(target=wrapped, daemon=daemon)
+        with self._workers_lock:
+            self._workers.add(t)
+            if track_for_shutdown:
+                self._op_workers.add(t)
         t.start()
         return t
 
@@ -334,10 +342,14 @@ class App:
         def work():
             ok = False
             try:
-                def prog(stage, msg, _m=None):
-                    self._post_ui(lambda m=msg: self.lbl_stage.configure(text=m))
-                ok, text = self.tunnel.start(n, on_progress=prog, expected_gen=expected_gen)
-                self.log(("[OK] " if ok else "[X] ") + text)
+                with self._op_lock:
+                    if self._closing_ev.is_set() or self._closing:
+                        self.log("窗口正在关闭，已取消隧道启动")
+                        return
+                    def prog(stage, msg, _m=None):
+                        self._post_ui(lambda m=msg: self.lbl_stage.configure(text=m))
+                    ok, text = self.tunnel.start(n, on_progress=prog, expected_gen=expected_gen)
+                    self.log(("[OK] " if ok else "[X] ") + text)
             except Exception as e:
                 self.log("[X] 隧道启动异常: %s" % e)
             finally:
@@ -350,7 +362,7 @@ class App:
                 self._post_ui(finish)
                 self._wake()
 
-        self._spawn_worker(work, daemon=True)
+        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
 
     def on_start(self):
         self._launch(self._get_route_count(), "=" * 46)
@@ -364,7 +376,8 @@ class App:
         def work():
             ok = False
             try:
-                ok, _msg = self.tunnel.stop()
+                with self._op_lock:
+                    ok, _msg = self.tunnel.stop()
             except Exception as e:
                 self.log("[X] 停止隧道异常: %s" % e)
             finally:
@@ -375,7 +388,7 @@ class App:
                 self._post_ui(finish)
                 self._wake()
 
-        self._spawn_worker(work, daemon=True)
+        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
 
     def on_rebuild(self):
         self._launch(self._get_route_count(), "重建 ...")
@@ -394,20 +407,29 @@ class App:
         self.lbl_tun.configure(text="处理中...", foreground="#c80")
 
         def work():
-            st_before = self.tun.state()
-            presence_before, ownership_before = st_before
-            now_st = st_before
+            now_st = self._tun_state
             try:
-                if ownership_before == Ownership.OWNED:
-                    ok, msg = self.tun.off_elevated()
-                elif presence_before == ResourceState.PRESENT and ownership_before == Ownership.FOREIGN:
-                    ok, msg = False, "检测到外部 sing-box 实例，未持有归属记录，拒绝操作"
-                elif presence_before == ResourceState.UNKNOWN:
-                    ok, msg = False, "无法确认系统 TUN 状态，已中止操作，请手动检查"
-                else:
-                    ok, msg = self.tun.on()
-                self.log(("[OK] " if ok else "[X] ") + msg)
-                now_st = self.tun.state()
+                with self._op_lock:
+                    if self._closing_ev.is_set() or self._closing:
+                        self.log("窗口正在关闭，已取消 TUN 操作")
+                        now_st = self.tun.state()
+                        return
+                    st_before = self.tun.state()
+                    presence_before, ownership_before = st_before
+                    now_st = st_before
+                    if ownership_before == Ownership.OWNED:
+                        ok, msg = self.tun.off_elevated()
+                    elif presence_before == ResourceState.PRESENT and ownership_before == Ownership.FOREIGN:
+                        ok, msg = False, "检测到外部 sing-box 实例，未持有归属记录，拒绝操作"
+                    elif presence_before == ResourceState.UNKNOWN:
+                        ok, msg = False, "无法确认系统 TUN 状态，已中止操作，请手动检查"
+                    else:
+                        if self._closing_ev.is_set() or self._closing:
+                            self.log("窗口正在关闭，已取消 TUN 启动")
+                            return
+                        ok, msg = self.tun.on()
+                    self.log(("[OK] " if ok else "[X] ") + msg)
+                    now_st = self.tun.state()
             except Exception as e:
                 self.log("[X] TUN 操作异常: %s" % e)
                 now_st = self.tun.state()
@@ -416,7 +438,7 @@ class App:
                 self._wake()
                 self._post_ui(lambda s=now_st: self._tun_done(s))
 
-        self._spawn_worker(work, daemon=True)
+        self._spawn_worker(work, daemon=False, track_for_shutdown=True)
 
     def _tun_done(self, tun_st):
         self._tun_busy = False
@@ -445,75 +467,95 @@ class App:
             self.lbl_tun.configure(text="未开启", foreground="#888")
 
     def _stop_monitor(self):
-        if self._mon_stop is not None:
-            self._mon_stop.set()
+        with self._mon_lock:
+            self._want_monitor = False
+            stop_ev = self._mon_stop
+        if stop_ev is not None:
+            stop_ev.set()
         self._wake()
 
     def _start_monitor(self):
-        if self._mon_thread is not None and self._mon_thread.is_alive():
-            return
-        stop_ev = threading.Event()
-        self._mon_stop = stop_ev
+        with self._mon_lock:
+            if self._closing or self._closing_ev.is_set() or self._destroyed:
+                self._want_monitor = False
+                return
+            self._want_monitor = True
+            if self._mon_thread is not None and self._mon_thread.is_alive():
+                return
+            stop_ev = threading.Event()
+            self._mon_stop = stop_ev
 
         def loop():
             fail = 0
             last_gen = -1
-            while not stop_ev.is_set():
-                tunnel_on = self.tunnel.running()
-                presence, _ownership = self._tun_state
-                if not tunnel_on and presence == ResourceState.ABSENT:
-                    if self._wait_mon(MONITOR_IDLE_SEC, stop_ev):
-                        return
-                self._sync_side_buttons()
-                if not self.tunnel.running():
-                    fail = 0
-                    self._ui(state="未启动", lat="-", conn="-", thr="-")
-                    if self._wait_mon(MONITOR_STOPPED_SEC, stop_ev):
-                        return
-                    continue
+            try:
+                while not stop_ev.is_set():
+                    tunnel_on = self.tunnel.running()
+                    presence, _ownership = self._tun_state
+                    if not tunnel_on and presence == ResourceState.ABSENT:
+                        if self._wait_mon(MONITOR_IDLE_SEC, stop_ev):
+                            return
+                    self._sync_side_buttons()
+                    if not self.tunnel.running():
+                        fail = 0
+                        self._ui(state="未启动", lat="-", conn="-", thr="-")
+                        if self._wait_mon(MONITOR_STOPPED_SEC, stop_ev):
+                            return
+                        continue
 
-                gen = self.tunnel.generation
-                if gen != last_gen:
-                    fail = 0
-                    last_gen = gen
+                    gen = self.tunnel.generation
+                    if gen != last_gen:
+                        fail = 0
+                        last_gen = gen
 
-                nconn = count_conns(AGG_PORT)
-                ok, ms = http_via_socks(AGG_PORT, timeout=5.0)
-                n_thr = self.tunnel.threads
-                dead, _stats = probe_all_routes(CLIENT_BASE, n_thr)
+                    nconn = count_conns(AGG_PORT)
+                    ok, ms = http_via_socks(AGG_PORT, timeout=5.0)
+                    n_thr = self.tunnel.threads
+                    dead, _stats = probe_all_routes(CLIENT_BASE, n_thr)
 
-                if not self.tunnel.is_current_generation(gen):
-                    fail = 0
-                    continue
+                    if not self.tunnel.is_current_generation(gen):
+                        fail = 0
+                        continue
 
-                healthy = ok and ms < HEALTH_SLOW_MS and not dead
-                if healthy:
-                    fail = 0
-                    state, lat = "已连接", "%dms" % ms
-                else:
-                    fail += 1
-                    if not ok:
-                        state, lat = "异常 (%d/3)" % fail, "超时"
-                    elif ms >= HEALTH_SLOW_MS:
-                        state, lat = "慢 (%dms, %d/3)" % (ms, fail), "%dms" % ms
+                    healthy = ok and ms < HEALTH_SLOW_MS and not dead
+                    if healthy:
+                        fail = 0
+                        state, lat = "已连接", "%dms" % ms
                     else:
-                        state, lat = "卡死%d路 (%d/3)" % (len(dead), fail), "%dms" % ms
-                if dead and ok:
-                    state += " [%s]" % ",".join(str(x) for x in dead)
-                self._ui(state=state, lat=lat, conn=str(nconn), thr=str(n_thr))
-                if (self.auto_heal_enabled.is_set()
-                        and fail >= HEALTH_FAILS_BEFORE_REBUILD
-                        and self.tunnel.running() and not self.busy
-                        and self.tunnel.is_current_generation(gen)):
-                    self.log("[!] 连续 %d 次异常（含慢速/卡死），自动重建 (gen=%d)" % (fail, gen))
-                    if dead:
-                        self.log("    卡死路: " + ",".join(str(x) for x in dead))
-                    fail = 0
-                    self._post_ui(lambda g=gen: self._auto_rebuild_for_gen(g))
-                if self._wait_mon(MONITOR_ACTIVE_SEC, stop_ev):
-                    return
+                        fail += 1
+                        if not ok:
+                            state, lat = "异常 (%d/3)" % fail, "超时"
+                        elif ms >= HEALTH_SLOW_MS:
+                            state, lat = "慢 (%dms, %d/3)" % (ms, fail), "%dms" % ms
+                        else:
+                            state, lat = "卡死%d路 (%d/3)" % (len(dead), fail), "%dms" % ms
+                    if dead and ok:
+                        state += " [%s]" % ",".join(str(x) for x in dead)
+                    self._ui(state=state, lat=lat, conn=str(nconn), thr=str(n_thr))
+                    if (self.auto_heal_enabled.is_set()
+                            and fail >= HEALTH_FAILS_BEFORE_REBUILD
+                            and self.tunnel.running() and not self.busy
+                            and self.tunnel.is_current_generation(gen)):
+                        self.log("[!] 连续 %d 次异常（含慢速/卡死），自动重建 (gen=%d)" % (fail, gen))
+                        if dead:
+                            self.log("    卡死路: " + ",".join(str(x) for x in dead))
+                        fail = 0
+                        self._post_ui(lambda g=gen: self._auto_rebuild_for_gen(g))
+                    if self._wait_mon(MONITOR_ACTIVE_SEC, stop_ev):
+                        return
 
-        self._mon_thread = self._spawn_worker(loop, daemon=True)
+            finally:
+                with self._mon_lock:
+                    if self._mon_thread is threading.current_thread():
+                        self._mon_thread = None
+                    need_restart = self._want_monitor and not self._closing and not self._closing_ev.is_set() and not self._destroyed
+                if need_restart:
+                    try:
+                        self.root.after(0, self._start_monitor)
+                    except Exception:
+                        self._post_ui(self._start_monitor)
+        with self._mon_lock:
+            self._mon_thread = self._spawn_worker(loop, daemon=True)
 
     def _sync_side_buttons(self):
         if self._tun_busy or self._closing:
@@ -550,73 +592,91 @@ class App:
         if self._closing or self._destroyed:
             return
         self._closing = True
+        self._closing_ev.set()
         self._lifecycle = LifecycleState.CLOSING
         self._set_busy(True)
         self.btn_tun.configure(state="disabled")
         self.btn_bench.configure(state="disabled")
-        self.lbl_state.configure(text="状态: 正在检查退出状态...")
+        self.lbl_state.configure(text="状态: 正在等待在途操作并检查退出状态...")
         self._stop_monitor()
 
         def shutdown_worker():
             failed_msg = None
             post_tun_st = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
             try:
-                tun_owned = self.tun.has_owned_process()
-                tun_st = self.tun.state()
-                tunnel_on = self.tunnel.has_live_children()
-
-                if tunnel_on or tun_owned:
-                    parts = []
-                    if tunnel_on:
-                        parts.append("隧道（%d 条）" % self.tunnel.threads)
-                    if tun_owned:
-                        parts.append("本实例 TUN 全局代理")
-                    msg = "以下本实例服务正在运行：\n\n  " + "\n  ".join(parts)
-                    msg += "\n\n退出会关闭本实例启动的服务。"
-
-                    confirmed = [False]
-                    answered = threading.Event()
-
-                    def ask_user():
-                        try:
-                            confirmed[0] = bool(messagebox.askokcancel("退出", msg))
-                        finally:
-                            answered.set()
-
-                    self._post_ui(ask_user)
-                    answered.wait()
-
-                    if not confirmed[0]:
-                        def cancel_close():
-                            self._closing = False
-                            self._lifecycle = LifecycleState.RUNNING if tunnel_on else LifecycleState.IDLE
-                            self._set_busy(False)
-                            self.btn_bench.configure(state="normal")
-                            self._refresh_tun_btn(tun_st)
-                            self._start_monitor()
-                        self._post_ui(cancel_close)
-                        return
-
-                if tun_owned:
-                    self._post_ui(lambda: self.lbl_tun.configure(text="正在关闭...", foreground="#c80"))
-                    ok, msg = self.tun.off_elevated()
-                    self.log(("[OK] " if ok else "[X] ") + msg)
-                    if not ok:
-                        failed_msg = "TUN 未能确认关闭：%s" % msg
-
-                if failed_msg is None and self.tunnel.has_live_children():
-                    ok, msg = self.tunnel.stop(quiet=True)
-                    if not ok:
-                        failed_msg = "隧道子进程未能确认退出：%s" % msg
+                # 先等待所有在途的资源变更工作线程排空，避免关闭期间并发启动 TUN/隧道
+                me = threading.current_thread()
+                drain_deadline = time.monotonic() + 15.0
+                while True:
+                    with self._workers_lock:
+                        pending = [t for t in self._op_workers if t is not me and t.is_alive()]
+                    if not pending:
+                        break
+                    left = drain_deadline - time.monotonic()
+                    if left <= 0:
+                        failed_msg = "仍有在途的隧道/TUN 操作未在超时内结束，无法确认退出安全"
+                        break
+                    pending[0].join(timeout=min(0.25, left))
 
                 if failed_msg is None:
-                    self._sweep_leftovers()
-                post_tun_st = self.tun.state()
+                    tun_owned = self.tun.has_owned_process()
+                    tun_st = self.tun.state()
+                    tunnel_on = self.tunnel.has_live_children()
+
+                    if tunnel_on or tun_owned:
+                        parts = []
+                        if tunnel_on:
+                            parts.append("隧道（%d 条）" % self.tunnel.threads)
+                        if tun_owned:
+                            parts.append("本实例 TUN 全局代理")
+                        msg = "以下本实例服务正在运行：\n\n  " + "\n  ".join(parts)
+                        msg += "\n\n退出会关闭本实例启动的服务。"
+
+                        confirmed = [False]
+                        answered = threading.Event()
+
+                        def ask_user():
+                            try:
+                                confirmed[0] = bool(messagebox.askokcancel("退出", msg))
+                            finally:
+                                answered.set()
+
+                        self._post_ui(ask_user)
+                        answered.wait()
+
+                        if not confirmed[0]:
+                            def cancel_close():
+                                self._closing = False
+                                self._lifecycle = LifecycleState.RUNNING if tunnel_on else LifecycleState.IDLE
+                                self._set_busy(False)
+                                self.btn_bench.configure(state="normal")
+                                self._refresh_tun_btn(tun_st)
+                                self._start_monitor()
+                            self._post_ui(cancel_close)
+                            return
+
+                    with self._op_lock:
+                        if tun_owned or self.tun.has_owned_process():
+                            self._post_ui(lambda: self.lbl_tun.configure(text="正在关闭...", foreground="#c80"))
+                            ok, msg = self.tun.off_elevated()
+                            self.log(("[OK] " if ok else "[X] ") + msg)
+                            if not ok:
+                                failed_msg = "TUN 未能确认关闭：%s" % msg
+
+                        if failed_msg is None and self.tunnel.has_live_children():
+                            ok, msg = self.tunnel.stop(quiet=True)
+                            if not ok:
+                                failed_msg = "隧道子进程未能确认退出：%s" % msg
+
+                    if failed_msg is None:
+                        self._sweep_leftovers()
+                    post_tun_st = self.tun.state()
             except Exception as e:
                 failed_msg = "退出清理异常: %s" % e
 
             def finish_close():
                 if failed_msg is not None:
+                    self._closing_ev.clear()
                     self._closing = False
                     self._lifecycle = LifecycleState.IDLE
                     self.lbl_tun.configure(text="清理失败", foreground="#c00")
