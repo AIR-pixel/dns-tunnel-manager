@@ -449,6 +449,9 @@ class AggregatorTests(unittest.TestCase):
         dead = free_port()
         listen = free_port()
         agg = socks_aggregator.Aggregator([dead, live], listen, quiet=True)
+        # 确保死上游初始评分更低，不受随机端口号大小影响，稳定验证故障切换
+        agg.ups[0].ewma_latency_ms = 10.0
+        agg.ups[1].ewma_latency_ms = 100.0
         threading.Thread(target=agg.run, daemon=True).start()
         deadline = time.time() + 5
         while time.time() < deadline and not probes.port_listening(listen):
