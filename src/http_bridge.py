@@ -29,6 +29,15 @@ http_bridge.py —— SOCKS5 转 HTTP 代理
     python socks_aggregator.py --upstreams 7001-7004 --listen 7000   # 先起聚合器
     python http_bridge.py --listen 8080 --socks 7000   # 再起桥
     系统代理填  http=127.0.0.1:8080
+【操作提示】
+    GUI 启动隧道时会自动启动本脚本，一般不需要手动运行。
+    启动成功后，在浏览器或应用里把 HTTP 代理设为 127.0.0.1:8080；支持 SOCKS5 的应用也可以直接填
+    127.0.0.1:7000。本程序不会替你修改 Windows 系统代理，停止隧道后记得关掉你手动设置的代理，
+    否则浏览器还会去连这个已经关闭的端口。
+    改端口请改根目录的 config.json（http_port / agg_port），不要只改这里的后备默认值。
+    本桥只转发 TCP，不转发 UDP。上面提到的 dnstt 是早期用法，当前 GUI 使用 Slipstream；
+    两者只要在本地提供 SOCKS5 端口，都能接在聚合器后面。
+
 """
 
 import argparse
@@ -38,6 +47,7 @@ import sys
 import threading
 import time
 
+# 每次转发最多读取 64 KB。这只是本机转发缓冲区，不改变隧道本身的 DNS 报文大小。
 BUF = 65536
 
 # 默认端口跟 gui_core.config 走。单独拷走这个文件时仍用原来的 8080 / 7000。
@@ -50,13 +60,17 @@ try:
 except ImportError:
     DEFAULT_LISTEN = 8080
     DEFAULT_SOCKS = 7000
+# CONNECT_TIMEOUT：等待 SOCKS5 建连的秒数。DNS 隧道延迟较高，所以给了 20 秒。
+# IDLE_TIMEOUT：连接建立后，连续多少秒没有任何数据就关闭，用来回收废弃的空闲连接。
 CONNECT_TIMEOUT = 20
 IDLE_TIMEOUT = 300
 
+# 每个连接由一个线程处理，多个线程会同时修改统计数字，所以用锁保护。
 stats_lock = threading.Lock()
 stats = {"conn": 0, "active": 0, "bytes": 0, "err": 0}
 
 
+# 只在命令行加 --verbose 时输出详细日志，方便单独排查某个网站为什么打不开。
 def log(verbose, *a):
     if verbose:
         print(*a, flush=True)
@@ -81,6 +95,7 @@ def socks5_connect(proxy_port, host, dport, timeout=CONNECT_TIMEOUT):
             s.close()
             return None
 
+        # 域名原样交给 SOCKS5，由隧道远端解析，不依赖当前网络的本地 DNS（门户网络可能把域名解析到登录页）。
         # 请求：优先用域名（让远端解析），纯 IP 就直接发 IP
         try:
             socket.inet_aton(host)
@@ -91,6 +106,7 @@ def socks5_connect(proxy_port, host, dport, timeout=CONNECT_TIMEOUT):
         if is_ip:
             req = b"\x05\x01\x00\x01" + socket.inet_aton(host)
         else:
+            # 中文域名要先转成 DNS 使用的 punycode（idna）编码。
             hb = host.encode("idna") if host.isascii() is False else host.encode()
             if len(hb) > 255:
                 s.close()
@@ -146,6 +162,8 @@ def relay(client, remote):
                          daemon=True)
     t.start()
     pump(remote, client, True)
+    # 另开一个线程转发“客户端 -> 远端”，当前线程转发“远端 -> 客户端”。
+    # 一个方向结束后最多再等 2 秒就关闭两端，避免线程一直挂着。
     t.join(timeout=2)
     for s in (client, remote):
         try:
@@ -165,6 +183,7 @@ def read_head(sock, limit=65536):
     """
     buf = b""
     while b"\r\n\r\n" not in buf:
+        # 请求头超过 64 KB 就放弃，防止异常客户端一直发送数据导致内存不断增长。
         if len(buf) > limit:
             return (None, b"")
         try:
@@ -255,18 +274,21 @@ def parse_target(method, url, headers):
     return (host, port, path)
 
 
+# 处理一个 HTTP 代理连接：读请求头 -> 找目标主机和端口 -> 经 SOCKS5 连接目标 -> 双向转发。
 def handle(client, addr, socks_port, verbose):
     with stats_lock:
         stats["conn"] += 1
         stats["active"] += 1
     remote = None
     try:
+        # 客户端连上后，30 秒内必须把请求头发完。
         client.settimeout(30)
         head, rest = read_head(client)
         if head is None:
             return
 
         try:
+            # iso-8859-1 能把每个字节一一对应成字符，编码回去也不会丢数据，所以用它处理 HTTP 头。
             text = head.decode("iso-8859-1")
         except Exception:
             return
@@ -282,9 +304,12 @@ def handle(client, addr, socks_port, verbose):
         headers = {}
         for ln in lines[1:]:
             if ":" in ln:
+                # HTTP 头名称不区分大小写，统一转成小写保存。注意：同名请求头只保留最后一个。
                 k, v = ln.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
 
+        # 请求格式不对返回 400；目标能解析出来、但经隧道连不上，返回 502。
+        # 看到 502 时，先确认隧道已启动，再看 src/_logs/client-*.log。
         target = parse_target(method, url, headers)
         if target is None:
             client.sendall(b"HTTP/1.1 400 Bad Request\r\n"
@@ -304,6 +329,7 @@ def handle(client, addr, socks_port, verbose):
             return
 
         if method == "CONNECT":
+            # CONNECT 主要用于 HTTPS：之后浏览器和目标网站之间直接进行 TLS 握手，本桥不解密内容。
             # 告诉客户端隧道已建立，之后纯字节流
             client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
             client.settimeout(IDLE_TIMEOUT)
@@ -317,6 +343,8 @@ def handle(client, addr, socks_port, verbose):
         # 普通 HTTP：重建请求行（用绝对 URI 或原始形式都行，
         # 目标是源站，用相对路径 + Host 头最通用）
         new_lines = ["{} {} HTTP/1.1".format(method, path)]
+        # Proxy-* 请求头只给代理看，不应转发给目标网站。
+        # 普通 HTTP 请求统一加 Connection: close，让一次请求对应一条连接，处理更简单。
         skip = {"proxy-connection", "proxy-authorization"}
         for k, v in headers.items():
             if k in skip:
@@ -352,6 +380,7 @@ def handle(client, addr, socks_port, verbose):
 
 # ---------------------------------------------------------------
 
+# 手动运行时每 5 秒打印一次连接数和流量；GUI 启动时带 --no-stats。
 def stats_printer(stop, verbose):
     last = 0
     last_t = time.time()
@@ -369,6 +398,7 @@ def stats_printer(stop, verbose):
         last, last_t = cur, now
 
 
+# 命令行参数：--listen 是给浏览器填的 HTTP 端口，--socks 是上游 SOCKS5 端口。
 def build_arg_parser():
     ap = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -376,12 +406,15 @@ def build_arg_parser():
                     help="HTTP 代理监听端口")
     ap.add_argument("--socks", type=int, default=DEFAULT_SOCKS,
                     help="上游 SOCKS5 端口（dnstt 聚合器）")
+    # 注意事项：默认只在本机监听。这个代理没有用户名和密码，改成 0.0.0.0 会让同一局域网的其他设备也能用你的隧道，
+    # 除非清楚后果并配置了防火墙，否则保持 127.0.0.1。
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--no-stats", action="store_true")
     return ap
 
 
+# 命令行入口：创建监听套接字，每来一个连接就开一个守护线程处理，按 Ctrl+C 退出。
 def main():
     args = build_arg_parser().parse_args()
 

@@ -2,7 +2,25 @@
 # -*- coding: utf-8 -*-
 """DNS 隧道客户端管理器（Windows，实验版）。pythonw 启动，隧道与 TUN 两个开关独立，不开机自启。
 
-逻辑在 gui_core/。"""
+逻辑在 gui_core/。
+
+【这个文件是干什么的】
+    项目的主入口，用 Python 自带的 tkinter 画窗口。界面上只有这里处理按钮、状态显示和日志；
+    真正启动隧道、探测、开 TUN 的工作交给 gui_core/ 里的模块。
+
+【使用顺序】
+    1. 双击 launch_gui.vbs（无控制台窗口）或 launch_gui.bat（找不到 Python 时会停留显示报错）。
+    2. 看窗口下方日志，确认读取的是你自己的 config.json。
+    3. 可选：点「优选 Resolver」。
+    4. 选择线程数（隧道条数），点「启动」。
+    5. 状态变成“已连接”后，把应用的代理设为窗口右下角显示的 SOCKS5 或 HTTP 地址。
+    6. 用完点窗口右上角关闭，在确认框里确认，程序会关掉自己启动的进程。
+
+【为什么要这么多线程和队列】
+    启动隧道、测速、探测都可能等好几秒。如果直接在界面线程里做，窗口会“未响应”。
+    所以耗时操作放进后台线程；而 tkinter 只能在主线程里改界面，后台线程就把日志和更新动作放进队列，
+    由主线程每 120 毫秒取出来执行。
+"""
 import os
 import queue
 import sys
@@ -10,6 +28,8 @@ import threading
 import time
 import traceback
 
+# 把 src/ 放到模块搜索路径的最前面，保证从任何目录启动都导入本项目的 gui_core，
+# 而不是别的同名模块。直接运行方式：cd src && python tunnel_gui.py。
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE in sys.path:
     sys.path.remove(HERE)
@@ -31,6 +51,8 @@ from gui_core.tun import Tun
 from gui_core.tunnel import Tunnel
 
 
+# 中文说明：IDLE 未启动，STARTING 启动中，启动成功后为 RUNNING；
+# STOPPING 停止中；CLOSING 正在关闭窗口；CLOSED 已关闭；ERROR 关闭失败后保留窗口供检查。
 class LifecycleState:
     """GUI 显式生命周期状态机。"""
 
@@ -43,15 +65,18 @@ class LifecycleState:
     ERROR = "ERROR"
 
 
+# 主窗口。创建 App 时只显示界面并开始监控，不会自动连接隧道，需要你点「启动」。
 class App:
     def __init__(self, root):
         self.root = root
         root.title("DNS Tunnel Manager (Experimental)")
+        # 想改窗口初始大小或最小尺寸，改这两行即可。
         root.geometry("700x600")
         root.minsize(620, 520)
 
         self.tunnel = Tunnel(self.log)
         self.tun = Tun(self.log)
+        # q 存日志文字，_ui_q 存需要在主线程执行的界面更新函数。
         self.q = queue.Queue()
         self._ui_q = queue.Queue()
         self._wake_mon = threading.Event()
@@ -59,11 +84,13 @@ class App:
         self._mon_stop = None
         self._mon_lock = threading.Lock()
         self._want_monitor = False
+        # _op_lock 让启动、停止隧道和开关 TUN 一个接一个执行，避免同时改动同一批进程。
         self._op_lock = threading.Lock()
         self._workers = set()
         self._op_workers = set()
         self._workers_lock = threading.Lock()
 
+        # “自动重连”默认开启。tkinter 变量只能在主线程读，所以另用一个线程安全的 Event 给监控线程看。
         self.auto_heal = tk.BooleanVar(value=True)
         self.auto_heal_enabled = threading.Event()
         self.auto_heal_enabled.set()
@@ -75,6 +102,7 @@ class App:
         self._closing = False
         self._closing_ev = threading.Event()
         self._destroyed = False
+        # 关闭窗口时最多等 15 秒让正在进行的操作结束；退出确认框 300 秒没人回答就取消退出。
         self._drain_timeout = 15.0
         self._confirm_timeout = 300.0
         # 保存 (ResourceState, Ownership)，不把 UNKNOWN 折叠为 False。
@@ -94,6 +122,7 @@ class App:
             self.log("[WARN] " + w)
         root.after(400, self._check_leftovers)
 
+    # 启动后台线程并登记。track_for_shutdown=True 表示这个线程会启动或停止进程，关闭窗口前必须等它结束。
     def _spawn_worker(self, target, daemon=True, track_for_shutdown=False):
         def wrapped():
             me = threading.current_thread()
@@ -122,9 +151,11 @@ class App:
         if not self._destroyed:
             self._ui_q.put(fn)
 
+    # 提前唤醒监控线程，让它立刻刷新状态，不用等满一个检查间隔。
     def _wake(self):
         self._wake_mon.set()
 
+    # 监控线程的可中断等待。返回 True 表示监控已被要求停止。
     def _wait_mon(self, seconds, stop_ev):
         end = time.time() + seconds
         while not stop_ev.is_set():
@@ -136,12 +167,14 @@ class App:
                 return stop_ev.is_set()
         return True
 
+    # 勾选或取消“自动重连”时，把界面上的选择同步给后台监控线程。取消后只显示异常，不会自动重建。
     def _on_auto_heal_toggle(self):
         if self.auto_heal.get():
             self.auto_heal_enabled.set()
         else:
             self.auto_heal_enabled.clear()
 
+    # 读取“线程数”输入框；填了非法内容就恢复默认值，超出范围就限制在 1 到 MAX_THREADS（32）之间。
     def _get_route_count(self):
         try:
             val = int(self.n_var.get())
@@ -159,6 +192,8 @@ class App:
             self._post_ui(lambda: self._report_leftovers(tun_st, proc_state, pids, adapter_state))
         self._spawn_worker(work, daemon=True)
 
+    # 把启动时的只读检查结果写进日志。如果这里提示发现 sing-box 或虚拟网卡，可能是你自己的其他代理或 VPN 软件，
+    # 确认来源后再处理，程序不会自动删除它们。
     def _report_leftovers(self, tun_st, proc_state, pids, adapter_state):
         if self._closing or self._destroyed:
             return
@@ -173,6 +208,7 @@ class App:
         self._tun_state = tun_st
         self._refresh_tun_btn(tun_st)
 
+    # 创建一个带标题的分组框，返回框内用于放置控件的一行。
     def _pack_row(self, parent, title):
         box = ttk.LabelFrame(parent, text=title)
         box.pack(fill="x", padx=8, pady=4)
@@ -180,6 +216,7 @@ class App:
         row.pack(fill="x", padx=8, pady=6)
         return row
 
+    # 创建全部界面控件。“线程数”其实是隧道客户端的条数，不是 CPU 线程数。
     def _build_ui(self):
         r1 = self._pack_row(self.root, "隧道")
         ttk.Label(r1, text="线程数:").pack(side="left")
@@ -206,6 +243,7 @@ class App:
         ttk.Label(r_res, text="并发测速 + EDNS0 检测", foreground="#888").pack(side="right")
 
         r2 = self._pack_row(self.root, "TUN 全局模式（独立开关 / 实验性）")
+        # TUN 是独立开关：停止隧道不会自动关闭 TUN，所以用完建议先关 TUN，再停隧道。
         self.btn_tun = ttk.Button(r2, text="开启 TUN", width=12, command=self.on_tun_toggle)
         self.btn_tun.pack(side="left")
         self.lbl_tun = ttk.Label(r2, text="状态未知", foreground="#888")
@@ -240,9 +278,11 @@ class App:
                   text="SOCKS5 127.0.0.1:%d   HTTP 127.0.0.1:%d" % (AGG_PORT, HTTP_PORT)
                   ).pack(side="right")
 
+    # 任何线程都可以调用这里写日志，只是把文字放进队列。
     def log(self, msg):
         self.q.put(msg)
 
+    # 主线程定时（120 毫秒）处理日志队列和界面更新队列。
     def _pump(self):
         if self._destroyed:
             return
@@ -252,6 +292,8 @@ class App:
                 try:
                     self.txt.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), m))
                     self.txt.see("end")
+                    # 界面日志超过 1500 行就删掉最早的 500 行，防止长时间运行后界面变慢。
+                    # 客户端的详细输出另存在 src/_logs/client-<端口>.log。
                     if int(self.txt.index("end-1c").split(".")[0]) > 1500:
                         self.txt.delete("1.0", "500.0")
                 except tk.TclError:
@@ -279,12 +321,16 @@ class App:
             except tk.TclError:
                 self._destroyed = True
 
+    # 操作进行中时禁用启动、停止、重建按钮，防止重复点击。
     def _set_busy(self, busy):
         self.busy = busy
         state = "disabled" if (busy or self._closing) else "normal"
         for b in (self.btn_start, self.btn_stop, self.btn_rebuild):
             b.configure(state=state)
 
+    # 「优选 Resolver」按钮：并发测试默认候选解析器以及当前解析器，选最好的一个。
+    # 测速固定查询 example.com，结果只说明解析器本身能否响应，不等于你的隧道一定能通。
+    # 选中的解析器不会写回 config.json；想长期使用，请手动改 config.json 的 resolver。
     def on_bench_resolvers(self):
         if self._bench_busy or self._closing:
             return
@@ -341,6 +387,8 @@ class App:
                 self.btn_bench.configure(state="normal")
             self.log("[X] 启动 Resolver 测速线程失败: %s" % e)
 
+    # 启动和重建共用的流程：检查端口 -> 禁用按钮 -> 后台启动 Tunnel -> 回到主线程恢复按钮并唤醒监控。
+    # 带宽或稳定性不理想时，可以先用 1 条确认能连通，再逐步增加到 4 条。
     def _launch(self, n, banner, expected_gen=None):
         if self.busy or self._closing:
             return
@@ -388,9 +436,11 @@ class App:
             self._set_busy(False)
             self.log("[X] 启动隧道工作线程失败: %s" % e)
 
+    # 「启动」按钮。
     def on_start(self):
         self._launch(self._get_route_count(), "=" * 46)
 
+    # 「停止」按钮：只停止隧道、聚合器和 HTTP 桥，不关闭 TUN。
     def on_stop(self):
         if self.busy or self._closing:
             return
@@ -419,6 +469,7 @@ class App:
             self._set_busy(False)
             self.log("[X] 停止隧道工作线程失败: %s" % e)
 
+    # 「重建」按钮：按当前输入的线程数和当前解析器重新启动全部隧道。已有的网页连接会断开，需要刷新。
     def on_rebuild(self):
         self._launch(self._get_route_count(), "重建 ...")
 
@@ -428,6 +479,8 @@ class App:
             return
         self._launch(self._get_route_count(), "自动重建 (gen=%d) ..." % gen, expected_gen=gen)
 
+    # TUN 按钮：本实例的 TUN 正在运行就关闭；没有运行就尝试开启。
+    # 检测到其他软件的 sing-box 或无法确认状态时，不做任何操作。
     def on_tun_toggle(self):
         if self._tun_busy or self._closing:
             return
@@ -473,10 +526,12 @@ class App:
             self.log("[X] 启动 TUN 工作线程失败: %s" % e)
             self._tun_done((ResourceState.UNKNOWN, Ownership.UNKNOWN))
 
+    # TUN 操作结束后，在主线程恢复按钮。
     def _tun_done(self, tun_st):
         self._tun_busy = False
         self._refresh_tun_btn(tun_st)
 
+    # 根据 TUN 状态更新按钮文字和状态标签。
     def _refresh_tun_btn(self, tun_st=None):
         if tun_st is None:
             tun_st = self._tun_state
@@ -499,6 +554,7 @@ class App:
             self.btn_tun.configure(text="开启 TUN")
             self.lbl_tun.configure(text="未开启", foreground="#888")
 
+    # 通知监控线程停止。
     def _stop_monitor(self):
         with self._mon_lock:
             self._want_monitor = False
@@ -507,6 +563,9 @@ class App:
             stop_ev.set()
         self._wake()
 
+    # 启动唯一的监控线程。隧道运行时每一轮：统计连接数 -> 经聚合口测真出网 -> 逐条探测每路隧道。
+    # 连通判定：聚合口探测成功、耗时小于 HEALTH_SLOW_MS（2500 毫秒）、并且没有卡死的单路。
+    # 连续 HEALTH_FAILS_BEFORE_REBUILD（3）次异常且开启了自动重连，就重建全部隧道。
     def _start_monitor(self):
         with self._mon_lock:
             if self._closing or self._closing_ev.is_set() or self._destroyed:
@@ -518,6 +577,7 @@ class App:
             stop_ev = threading.Event()
             self._mon_stop = stop_ev
 
+        # fail 是连续异常次数；last_gen 用来发现隧道已经换了一轮，换轮后清零计数。
         def loop():
             fail = 0
             last_gen = -1
@@ -546,10 +606,13 @@ class App:
                     n_thr = self.tunnel.threads
                     dead, _stats = probe_all_routes(CLIENT_BASE, n_thr)
 
+                    # 探测期间用户可能已经停止或重建了隧道，这时本轮结果作废。
                     if not self.tunnel.is_current_generation(gen):
                         fail = 0
                         continue
 
+                    # 隧道运行中会定时做这些探测，探测本身也会消耗少量隧道流量。
+                    # 注意：界面文字里的分母 “/3” 是写死的；如果你改了 config.py 里的 HEALTH_FAILS_BEFORE_REBUILD，记得同步改下面三处显示文字。
                     healthy = ok and ms < HEALTH_SLOW_MS and not dead
                     if healthy:
                         fail = 0
@@ -591,6 +654,7 @@ class App:
                 self._mon_thread = None
                 self.log("[X] 启动状态监控线程失败: %s" % e)
 
+    # 监控线程定期重新查询 TUN 状态，有变化就更新界面。
     def _sync_side_buttons(self):
         if self._tun_busy or self._closing:
             return
@@ -599,6 +663,7 @@ class App:
             self._tun_state = tun_now
             self._post_ui(lambda s=tun_now: self._refresh_tun_btn(s))
 
+    # 后台线程通过这个函数更新状态栏；实际修改控件的动作在主线程执行。
     def _ui(self, **kw):
         def apply():
             if self._destroyed:
@@ -613,6 +678,7 @@ class App:
                 self.lbl_thr.configure(text="隧道: " + kw["thr"])
         self._post_ui(apply)
 
+    # 确认可以退出后销毁窗口，mainloop 随之结束。
     def _destroy_root(self):
         self._destroyed = True
         self._lifecycle = LifecycleState.CLOSED
@@ -717,6 +783,7 @@ class App:
                             )
                             return
 
+                    # 先关闭 TUN，再停止隧道：这样系统流量不会在 TUN 还开着的时候失去隧道出口。
                     with self._op_lock:
                         if tun_owned or self.tun.has_owned_process():
                             self._post_ui(lambda: self.lbl_tun.configure(text="正在关闭...", foreground="#c80"))
@@ -738,6 +805,7 @@ class App:
                         post_tun_st = (ResourceState.UNKNOWN, Ownership.UNKNOWN)
                         if failed_msg is None:
                             failed_msg = "关闭后查询 TUN 状态异常: %s" % e
+                    # 如果无法确认最终的 TUN 状态，宁可保留窗口并报错，也不假装已经安全退出。
                     if failed_msg is None and post_tun_st[0] == ResourceState.UNKNOWN:
                         failed_msg = "无法确认系统 TUN 最终状态，已保留窗口以便手动检查"
             except Exception as e:
@@ -783,6 +851,7 @@ def main():
         return 1
     root = tk.Tk()
     try:
+        # 调整 tkinter 的缩放比例，高分屏上觉得界面太小或太大可以改这个数值。
         root.call("tk", "scaling", 1.2)
     except Exception:
         pass

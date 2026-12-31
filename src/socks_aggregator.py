@@ -3,6 +3,22 @@
 """
 socks_aggregator.py —— SOCKS5 多路聚合器（延迟感知选路 + 自动熔断隔离）
 
+【这个文件是干什么的】
+    对外只开一个 SOCKS5 端口（默认 127.0.0.1:7000），背后连着多条隧道客户端
+    （7001、7002 …）。每进来一个连接，就挑一条合适的隧道转过去。
+    它只在本机端口之间转发 TCP 字节，不解析 SOCKS5 内容，所以上游是什么 SOCKS5 服务都可以
+    （Slipstream、dnstt 等在本地开 SOCKS5 端口的客户端都能接）。
+
+【为什么不用简单轮询】
+    各条 DNS 隧道的速度和稳定性不一样。轮询会把连接平均分给慢的那条；
+    这里用 score = (当前活跃连接数 + 1) × 平均延迟，分数越低越优先，
+    又快又空闲的隧道会分到更多连接。
+
+【熔断器的三种状态】
+    closed（正常）  -> 连续连接失败达到阈值 -> open（隔离，暂时不分配新连接）
+    open 冷却期满   -> half_open（半开，只放一个连接去试）
+    半开成功 -> closed；半开失败 -> 重新 open 再冷却一轮。
+
 问题：
     单条 DNS 隧道吞吐与抖动受限；多开 N 条隧道并行能显著叠加带宽，
     但每个实例占一个本地端口，浏览器/应用只能填一个，且某一路变慢或挂掉时
@@ -36,6 +52,11 @@ import sys
 import threading
 import time
 
+# BUF：每次转发最多读取的字节数。
+# MIN_LATENCY_MS：延迟下限，防止延迟为 0 时评分失去区分度。
+# DEFAULT_INITIAL_LATENCY_MS：还没测到延迟时的初始估计值。
+# DEFAULT_EWMA_ALPHA：EWMA 平滑系数，越大越看重新测到的延迟（反应快但更容易抖）。
+# DEFAULT_FAILURE_THRESHOLD / DEFAULT_COOLDOWN_SEC：连续失败几次熔断、隔离多少秒。
 BUF = 65536
 MIN_LATENCY_MS = 0.5
 DEFAULT_INITIAL_LATENCY_MS = 100.0
@@ -70,6 +91,7 @@ def parse_ports(spec):
     return out
 
 
+# 代表一条上游隧道（一个本地端口），保存它的连接数、流量、延迟估计和熔断状态。
 class Upstream:
     def __init__(self, port, initial_latency_ms=DEFAULT_INITIAL_LATENCY_MS,
                  ewma_alpha=DEFAULT_EWMA_ALPHA,
@@ -98,6 +120,7 @@ class Upstream:
         with self.lock:
             return self.score_locked()
 
+    # 根据隔离截止时间判断状态：没被隔离 -> closed；还没到截止 -> open；已过截止 -> half_open。
     def circuit_state_locked(self, now):
         if self.quarantined_until <= 0.0:
             return "closed"
@@ -110,6 +133,7 @@ class Upstream:
         with self.lock:
             return self.circuit_state_locked(t)
 
+    # 更新 EWMA 延迟：新值 = alpha × 本次测量 + (1 - alpha) × 旧值。第一次直接采用测量值。
     def record_latency(self, latency_ms):
         val = max(MIN_LATENCY_MS, float(latency_ms))
         with self.lock:
@@ -123,6 +147,7 @@ class Upstream:
     def record_failure(self, now=None):
         t = time.monotonic() if now is None else now
         with self.lock:
+            # 半开探测又失败时，不用再累计到阈值，直接重新隔离。
             was_half_open = (self.quarantined_until > 0.0 and t >= self.quarantined_until)
             self.fails += 1
             self.half_open_probe_in_flight = False
@@ -199,6 +224,8 @@ class Aggregator:
         order = self.pick_order(now=now)
         return order[0] if order else None
 
+    # round 策略：按轮询顺序排，跳过隔离中的。
+    # least 策略：半开的排前面（优先给机会试探恢复），其余按评分从低到高排。
     def pick_order(self, now=None):
         """按优先级返回当前可尝试的上游列表（自动跳过熔断隔离期内的上游）。"""
         t = self.clock() if now is None else now
@@ -237,6 +264,7 @@ class Aggregator:
         return [item[2] for item in half_open] + [item[3] for item in closed]
 
     # ---- 单条连接 ----
+    # 处理一个客户端连接：按顺序尝试上游，成功就双向转发，全部失败就断开客户端。
     def handle(self, client, addr):
         now = self.clock()
         ups = self.pick_order(now=now)
@@ -250,10 +278,14 @@ class Aggregator:
                 continue
             t0 = self.clock()
             try:
+                # 连接本地隧道客户端端口，最多等 8 秒。
                 s = socket.create_connection(("127.0.0.1", u.port), timeout=8)
+                # 关闭 Nagle 算法，小数据包立即发出，减少交互式请求的延迟。
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.settimeout(None)
                 connect_ms = (self.clock() - t0) * 1000.0
+                # 连接本机端口通常不到 1 毫秒；只有明显偏慢（>= 5ms）时才拿它更新延迟，
+                # 避免本机连接时间把真正反映隧道速度的首字节延迟冲淡。
                 if connect_ms >= 5.0:
                     u.record_latency(connect_ms)
                 upstream, up_sock = u, s
@@ -287,6 +319,7 @@ class Aggregator:
                 except Exception:
                     pass
 
+    # a 是客户端，b 是上游。in = 客户端发给上游，out = 上游回给客户端。
     def pipe(self, a, b, u):
         """双向搬运，并统计首字节往返延迟（TTFB）用于更新 EWMA 选路权重。"""
         timing = {"req_t": None, "recorded": False}
@@ -302,6 +335,7 @@ class Aggregator:
                     elif direction == "out" and not timing["recorded"]:
                         timing["recorded"] = True
                         if timing["req_t"] is not None:
+                            # 首字节往返延迟 = 客户端发出第一批数据 到 上游返回第一批数据 的时间，最能反映这条隧道的快慢。
                             ttfb_ms = (self.clock() - timing["req_t"]) * 1000.0
                             u.record_latency(ttfb_ms)
                     dst.sendall(d)
@@ -313,6 +347,7 @@ class Aggregator:
             except Exception:
                 pass
             finally:
+                # 一个方向读到结束时，只关闭另一个方向的“写”，让对端知道数据发完了，另一个方向仍可继续收。
                 # 半关闭：让另一端也能收尾
                 try:
                     dst.shutdown(socket.SHUT_WR)
@@ -327,6 +362,8 @@ class Aggregator:
         t2.join()
 
     # ---- 统计 ----
+    # --stats 时每 3 秒打印一行：端口后面的 * 表示活跃连接数，括号里是 EWMA 延迟，
+    # [OPEN] 表示正在熔断隔离，[HALF] 表示半开等待试探。
     def reporter(self):
         last = {}
         while not self.stop.wait(3.0):
@@ -352,6 +389,7 @@ class Aggregator:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
+            # 只监听 127.0.0.1（本机），局域网里的其他设备连不进来，更安全。
             srv.bind(("127.0.0.1", self.listen_port))
         except OSError as e:
             print("[!] 绑定 127.0.0.1:{} 失败: {}".format(self.listen_port, e))

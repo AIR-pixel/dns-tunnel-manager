@@ -1,5 +1,5 @@
 {
-  "_comment": "复制本文件为 config.json 后修改。以 _ 开头的键会被忽略。所有非 _ 键均与 src/gui_core/config.py 的 DEFAULTS 一一对应。若需配置 sing-box TUN，请另外复制 src/singbox-tun-global.example.json 为 src/singbox-tun-global.json（其中示例服务器地址 203.0.113.10 需替换为真实地址）。",
+  "_comment": "复制本文件为 config.json 后修改。以 _ 开头的键会被忽略。所有非 _ 键均与 src/gui_core/config.py 的 DEFAULTS 一一对应。若需配置 sing-box TUN，请另外复制 src/singbox-tun-global.example.json 为 src/singbox-tun-global.json（其中示例服务器地址 203.0.113.10 需替换为真实地址）。 配置说明：domain 填服务端使用的隧道子域名（该子域名需通过 NS 记录委派给你的服务器）；resolver 填 DNS 解析器 IP:端口；congestion 是传给客户端的拥塞控制参数，默认 bbr；probe_host/probe_path 用于检查整体能否出网；route_probe_host/route_probe_path 用于逐条检查每路隧道，两者都必须是支持 HTTP 80 端口的网站；agg_port 是给应用使用的 SOCKS5 端口；client_base 是第一条隧道的端口，default_routes 是隧道条数（1-32）；http_port 是给应用使用的 HTTP 代理端口。修改后重启 GUI。详细说明见 docs/CODE_WALKTHROUGH.md。",
   "domain": "t.example.com",
   "resolver": "8.8.8.8:53",
   "congestion": "bbr",

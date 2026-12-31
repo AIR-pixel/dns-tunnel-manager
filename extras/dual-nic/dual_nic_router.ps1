@@ -63,6 +63,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('status', 'apply', 'rollback')]
+    # 不带参数时默认只读查看状态，避免不小心修改网络。
     [string]$Action = 'status',
 
     [string]$ConfigPath = '',
@@ -70,15 +71,28 @@ param(
     [switch]$DryRun
 )
 
+# 【这个文件是干什么的】可选的双网卡分流工具，和主程序 GUI 相互独立。
+# 主网卡负责默认上网；只有配置里列出的地址或网段走副网卡。
+# 【操作顺序】
+#   1. 把本目录 dual_nic_config.example.json 复制为 dual_nic_config.json，按自己的电脑填写。
+#   2. 运行 -Action status 查看现状，再运行 -Action apply -DryRun 预览变更。这两步不修改系统。
+#   3. 确认无误后，以管理员身份运行 -Action apply。
+#   4. 不再需要时，以管理员身份运行 -Action rollback 恢复原设置。
+# 【为什么这样设计】两张网卡都有默认网关时，Windows 可能把所有流量都送到副网卡。
+# 给副网卡设置较大的接口跃点，可以让默认流量留在主网卡；再用更精确的目标网段路由，把指定流量送到副网卡。
+# 【注意】保存时保留 UTF-8 BOM，否则 Windows PowerShell 5.1 读取中文会乱码。
+# 遇到错误时不要删除 dual_nic_state.json，它保存着修改前的原始设置，是恢复的唯一依据。
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir 'dual_nic_config.json' }
+# dual_nic_state.json 是脚本自动生成的快照，不要手写或提交到 Git。锁文件用于防止同时执行两次修改。
 $StatePath = Join-Path $ScriptDir 'dual_nic_state.json'
 $LockPath  = Join-Path $ScriptDir '.dual_nic_router.lock'
 
 # ---------------------------------------------------------------- output
 
+# 下面几个函数只负责用不同颜色输出提示。[PLAN] 表示预览模式下计划执行、但没有实际执行的操作。
 function Write-Head($text) {
     Write-Host ''
     Write-Host ('=' * 64) -ForegroundColor DarkCyan
@@ -91,12 +105,14 @@ function Write-Err2($text) { Write-Host "  [ERROR] $text" -ForegroundColor Red }
 function Write-Info($text) { Write-Host "          $text" -ForegroundColor Gray }
 function Write-Plan($text) { Write-Host "  [PLAN]  $text" -ForegroundColor Magenta }
 
+# 检查是否以管理员身份运行。只有实际执行 apply 或 rollback 才需要管理员权限。
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# 开始前检查所需的 Windows 网络命令是否齐全，缺少就直接停止。
 function Assert-NetCmdletsAvailable {
     $required = @(
         'Get-NetAdapter',
@@ -119,6 +135,7 @@ function Assert-NetCmdletsAvailable {
 
 # ---------------------------------------------------------------- locking
 
+# 独占打开锁文件。已被其他操作占用时立即报错；进程崩溃后操作系统会自动释放锁。
 function Enter-OperationLock {
     $fs = $null
     try {
@@ -141,6 +158,7 @@ function Enter-OperationLock {
     }
 }
 
+# 关闭句柄，释放操作锁。
 function Exit-OperationLock($handle) {
     if ($null -ne $handle) {
         try {
@@ -151,6 +169,7 @@ function Exit-OperationLock($handle) {
     }
 }
 
+# 只读检查锁当前是否被占用，供 status 显示。
 function Test-OperationLockHeld {
     if (-not (Test-Path -LiteralPath $LockPath)) {
         return $false
@@ -175,6 +194,7 @@ function Test-OperationLockHeld {
 
 # ---------------------------------------------------------------- validation helpers
 
+# 严格检查整数范围，拒绝 true/false 等会被 PowerShell 自动转换的值。
 function Test-StrictInt($val, [int]$min = 1, [int]$max = [int]::MaxValue) {
     if ($null -eq $val) { return $false }
     if ($val -is [bool]) { return $false }
@@ -199,6 +219,7 @@ function Test-ValidGuid($val) {
     return ($g -ne [Guid]::Empty)
 }
 
+# 把网卡 GUID 统一成小写标准格式，方便比较。空 GUID 视为无效。
 function ConvertTo-NormalizedGuid($val) {
     $g = [Guid]::Empty
     if ($null -eq $val -or -not [Guid]::TryParse("$val".Trim(), [ref]$g) -or $g -eq [Guid]::Empty) {
@@ -207,6 +228,7 @@ function ConvertTo-NormalizedGuid($val) {
     return $g.ToString('D').ToLowerInvariant()
 }
 
+# 整理 IPv4 地址或网段。只写单个 IP 会自动补成 /32；网段会把主机位清零（例如 198.51.100.7/24 变成 198.51.100.0/24）。
 function ConvertTo-NormalizedPrefix([string]$prefix) {
     $p = $prefix.Trim()
     if ($p -notmatch '/') { $p = "$p/32" }
@@ -229,6 +251,16 @@ function ConvertTo-NormalizedPrefix([string]$prefix) {
     return "$norm/$len"
 }
 
+# 读取并检查配置。配置项含义：
+#   primary_adapter    主网卡名称，用 Get-NetAdapter 输出中的 Name 列，必须完全一致
+#   secondary_adapter  副网卡名称，不能和主网卡相同
+#   primary_metric     主网卡接口跃点（1-9999，越小越优先）；填 null 表示不修改主网卡
+#   secondary_metric   副网卡接口跃点，默认 9000，数值大，降低副网卡的默认优先级
+#   secondary_gateway  副网卡的 IPv4 网关；留空则自动从副网卡的默认路由中查找
+#   route_metric       新增的指定路由的跃点，默认 1
+#   pinned_prefixes    要走副网卡的 IPv4 地址或网段数组
+#   remove_secondary_ipv6_default_route  必须保持 false，当前版本不支持删除 IPv6 默认路由
+# 示例配置里的地址都是文档保留地址，使用前必须换成实际地址。
 function Read-Config {
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         throw "Config file not found: $ConfigPath (copy dual_nic_config.example.json to dual_nic_config.json)"
@@ -238,6 +270,7 @@ function Read-Config {
 
     if (-not $cfg.primary_adapter)   { throw "Config: 'primary_adapter' is required" }
     if (-not $cfg.secondary_adapter) { throw "Config: 'secondary_adapter' is required" }
+    # 这样填写的两个名字首先在字面上不能相同；后面还会检查它们是否其实指向同一张网卡。
     if ($cfg.primary_adapter -eq $cfg.secondary_adapter) {
         throw 'Config: primary_adapter and secondary_adapter must be different'
     }
@@ -287,6 +320,7 @@ function Read-Config {
 
 # ---------------------------------------------------------------- tri-state query helpers
 
+# 判断查询异常是不是“确实没有这条记录”。其他异常（如权限不足）都归为 UNKNOWN。
 function Test-IsNotFoundError($errRecord) {
     if ($null -eq $errRecord) { return $false }
     if ($errRecord.CategoryInfo -and $errRecord.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
@@ -299,6 +333,7 @@ function Test-IsNotFoundError($errRecord) {
     return $false
 }
 
+# 查询指定目标前缀的路由。ActiveStore 是当前生效的路由，PersistentStore 是重启后仍会保留的路由。
 function Get-RoutesForPrefixTriState([string]$prefix, [string]$policyStore = '') {
     try {
         if ($policyStore) {
@@ -320,6 +355,7 @@ function Get-RoutesForPrefixTriState([string]$prefix, [string]$policyStore = '')
     }
 }
 
+# 按名称查网卡，只在首次应用时使用。
 function Get-AdapterByNameTriState([string]$alias) {
     try {
         $res = @(Get-NetAdapter -Name $alias -ErrorAction Stop)
@@ -337,6 +373,7 @@ function Get-AdapterByNameTriState([string]$alias) {
     }
 }
 
+# 按 GUID 查网卡。网卡名称可以被用户修改，索引也可能在重启或重装驱动后变化，GUID 更稳定，所以回滚时用 GUID。
 function Get-AdapterByGuidTriState([string]$guid) {
     $norm = ConvertTo-NormalizedGuid $guid
     try {
@@ -359,6 +396,7 @@ function Get-AdapterByGuidTriState([string]$guid) {
     }
 }
 
+# 按索引或名称查询 IPv4 接口，用来读取当前跃点和自动跃点设置。
 function Get-IPInterfaceByIndexTriState([int]$ifIndex) {
     try {
         $res = @(Get-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction Stop)
@@ -393,6 +431,7 @@ function Get-IPInterfaceByAliasTriState([string]$alias) {
     }
 }
 
+# 从默认路由 0.0.0.0/0 中找这张网卡的网关。
 function Get-DefaultGateway([string]$alias) {
     $q = Get-RoutesForPrefixTriState '0.0.0.0/0'
     if ($q.state -ne 'PRESENT') { return $null }
@@ -401,6 +440,7 @@ function Get-DefaultGateway([string]$alias) {
     return $null
 }
 
+# 配置里填了副网卡网关就用填写的值，否则自动探测。副网卡没有默认网关时需要手动填写。
 function Resolve-SecondaryGateway($cfg) {
     if ($cfg.secondary_gateway) { return "$($cfg.secondary_gateway)" }
     return Get-DefaultGateway $cfg.secondary_adapter
@@ -408,6 +448,7 @@ function Resolve-SecondaryGateway($cfg) {
 
 # ---------------------------------------------------------------- snapshot I/O & schema v3
 
+# 创建初始快照：目标文件已存在时失败，绝不覆盖之前保存的原始设置。
 function Write-JsonAtomicCreate([string]$path, $obj) {
     $tmp = '{0}.{1}.tmp' -f $path, [Guid]::NewGuid().ToString('N')
     $json = $obj | ConvertTo-Json -Depth 8
@@ -422,6 +463,7 @@ function Write-JsonAtomicCreate([string]$path, $obj) {
     }
 }
 
+# 更新已有快照：先写临时文件再整体替换，避免中途断电留下半个文件。
 function Write-JsonAtomicUpdate([string]$path, $obj) {
     $tmp = '{0}.{1}.tmp' -f $path, [Guid]::NewGuid().ToString('N')
     $json = $obj | ConvertTo-Json -Depth 8
@@ -435,6 +477,7 @@ function Write-JsonAtomicUpdate([string]$path, $obj) {
     }
 }
 
+# 检查快照格式是否完整、版本是否为 3。动系统之前和回滚之前都会检查，确保每一步都有足够信息可以恢复。
 function Assert-ValidState($state) {
     if ($null -eq $state -or -not ($state -is [PSCustomObject])) {
         throw "State snapshot is empty or invalid JSON object: $StatePath"
@@ -573,6 +616,7 @@ function Assert-ValidState($state) {
     }
 }
 
+# 记录一张网卡修改前的跃点、是否自动跃点，以及计划设置的新跃点。网卡必须能唯一找到。
 function Get-MetricSnapshot([string]$role, [string]$alias, $plannedMetric) {
     $adQ = Get-AdapterByNameTriState $alias
     if ($adQ.state -eq 'UNKNOWN') {
@@ -624,6 +668,7 @@ function Get-MetricSnapshot([string]$role, [string]$alias, $plannedMetric) {
     }
 }
 
+# 检查网卡当前设置是否已经恢复成修改前的样子。
 function Test-InterfaceMatchesBefore($ipObj, $before) {
     $curAuto = "$($ipObj.AutomaticMetric)"
     if ($before.automatic_metric -eq 'Enabled') {
@@ -632,6 +677,7 @@ function Test-InterfaceMatchesBefore($ipObj, $before) {
     return ($curAuto -eq 'Disabled' -and ([int]$ipObj.InterfaceMetric -eq [int]$before.interface_metric))
 }
 
+# 判断系统中的一条路由是否和快照记录的一致（网卡、下一跳、跃点、目标前缀）。
 function Test-RouteMatchesEntry($routeObj, [int]$ifIndex, [string]$nextHop, $routeMetric = $null, [string]$destPrefix = '') {
     if ($null -eq $routeObj) { return $false }
     if (-not ($routeObj.PSObject.Properties.Name -contains 'InterfaceIndex')) { return $false }
@@ -646,12 +692,14 @@ function Test-RouteMatchesEntry($routeObj, [int]$ifIndex, [string]$nextHop, $rou
     return $true
 }
 
+# 判断某一项是否确定还没执行。只有确定没执行的项目，回滚时才可以安全跳过。
 function Test-IsCleanlyUnapplied($item) {
     if ($null -eq $item) { return $true }
     $st = if ($item.PSObject.Properties.Name -contains 'status') { "$($item.status)" } else { '' }
     return ($item.applied -eq $false -and ($st -in @('planned', 'unchanged')))
 }
 
+# 用 GUID 找到唯一一张网卡；找不到或找到多张就报错，不按旧名称猜测。
 function Resolve-UniqueAdapterByGuid([string]$guid, [string]$contextLabel) {
     $adQ = Get-AdapterByGuidTriState $guid
     if ($adQ.state -eq 'UNKNOWN') {
@@ -663,6 +711,7 @@ function Resolve-UniqueAdapterByGuid([string]$guid, [string]$contextLabel) {
     return $adQ.items[0]
 }
 
+# 恢复一张网卡原来的跃点。如果发现当前值和本脚本设置的值不同，说明之后被你或其他程序改过，此时拒绝覆盖。
 function Restore-Metric($snap) {
     if (-not $snap) { return }
     if (Test-IsCleanlyUnapplied $snap) {
@@ -711,6 +760,7 @@ function Restore-Metric($snap) {
     }
 }
 
+# 回滚结束后重新读取系统状态，独立确认所有设置都已恢复。
 function Test-RestoredState($state, $failures) {
     $verified = $true
 
@@ -780,6 +830,7 @@ function Test-RestoredState($state, $failures) {
 
 # ---------------------------------------------------------------- status
 
+# -Action status：只读显示两张网卡、默认路由、指定路由，以及是否存在快照。
 function Show-Status($cfg) {
     Write-Head 'Dual-NIC routing status (read-only diagnostics)'
 
@@ -864,15 +915,18 @@ function Show-Status($cfg) {
 
 # ---------------------------------------------------------------- apply
 
+# -Action apply：检查环境 -> 保存快照 -> 修改接口跃点 -> 添加指定路由 -> 显示结果。
 function Invoke-Apply($cfg) {
     Write-Head $(if ($DryRun) { 'Apply dual-NIC split routing (DRY RUN)' } else { 'Apply dual-NIC split routing' })
 
+    # 已有快照说明之前的修改还没回滚。要改配置，先 rollback，再修改配置并重新 apply。
     if ((Test-Path -LiteralPath $StatePath) -and -not $DryRun) {
         Write-Err2 "State snapshot already exists: $StatePath"
         Write-Info 'Run -Action rollback first, so the original settings are not overwritten by an already-applied state.'
         exit 1
     }
 
+    # 实验版本禁用了删除 IPv6 默认路由，因为还没验证 Windows 能否正确恢复。请保持配置为 false。
     if ($cfg.remove_secondary_ipv6_default_route -eq $true) {
         throw "Config: 'remove_secondary_ipv6_default_route' is disabled in this experimental release because dynamic IPv6 Router Advertisement (RA) route restoration semantics are not yet verified on real Windows hosts."
     }
@@ -894,6 +948,8 @@ function Invoke-Apply($cfg) {
     $secondaryAd = Resolve-UniqueAdapterByGuid $secondarySnap.interface_guid "resolve secondary adapter '$($cfg.secondary_adapter)'"
     $secondaryIfIndex = [int]$secondaryAd.InterfaceIndex
 
+    # 快照结构。interfaces 记录网卡跃点，pinned_routes 记录本次新增的路由。
+    # 系统里已经存在且完全相同的路由不会被记入快照，回滚时也不会删除它。
     $state = [ordered]@{
         version               = 3
         created_at            = (Get-Date).ToString('o')
@@ -937,10 +993,12 @@ function Invoke-Apply($cfg) {
         }
     }
 
+    # 已有冲突路由时直接停止，不覆盖。按提示到系统里手动检查这些路由，或修改 pinned_prefixes。
     if ($conflicts.Count -gt 0) {
         throw ("Refusing to overwrite pre-existing conflicting routes: {0}. Remove or adjust them manually before running apply." -f ($conflicts -join '; '))
     }
 
+    # 把快照转成 JSON 再转回来检查，确保写到磁盘后仍能正确读取。
     # Pre-write JSON round-trip schema validation (runs for BOTH real apply and -DryRun before any OS mutation)
     $serialized = $state | ConvertTo-Json -Depth 8
     $validated = $serialized | ConvertFrom-Json
@@ -956,6 +1014,8 @@ function Invoke-Apply($cfg) {
     # ---- 1. interface metrics ----
     Write-Host ''
     Write-Host '  [1/3] Interface metrics' -ForegroundColor White
+    # 先提高副网卡的跃点，再调整主网卡。每次修改前先记录 applying，修改后回读确认，再记录 applied。
+    # 如果中途失败留下 applying 或 unknown，需要人工对照快照检查。
     # Apply secondary first, then primary (only when planned.metric is non-null).
     foreach ($snap in @($secondarySnap, $primarySnap)) {
         $targetMetric = $snap.planned.metric
@@ -994,6 +1054,7 @@ function Invoke-Apply($cfg) {
         }
     }
 
+    # 新增的路由写入 PersistentStore，重启电脑后仍然存在，所以不用时一定要执行 rollback。
     # ---- 2. pinned routes ----
     Write-Host ''
     Write-Host '  [2/3] Pinned routes via secondary gateway' -ForegroundColor White
@@ -1048,6 +1109,8 @@ function Invoke-Apply($cfg) {
 
 # ---------------------------------------------------------------- rollback
 
+# -Action rollback：按快照删除本脚本添加的路由 -> 恢复网卡跃点 -> 回读验证。
+# 回滚只读取快照，不读取当前配置，所以改过配置文件也不影响恢复。
 function Invoke-Rollback {
     Write-Head $(if ($DryRun) { 'Rollback dual-NIC split routing (DRY RUN)' } else { 'Rollback dual-NIC split routing' })
 
@@ -1088,6 +1151,7 @@ function Invoke-Rollback {
         $resolvedIfIndex = [int]$adQ.items[0].InterfaceIndex
         $resolvedAlias = $adQ.items[0].Name
 
+        # 持久路由和当前生效路由两处都要删除，只删与快照完全匹配的那一条。
         foreach ($store in @('PersistentStore', 'ActiveStore')) {
             $rq = Get-RoutesForPrefixTriState $p.destination_prefix $store
             if ($rq.state -eq 'UNKNOWN') {
@@ -1153,6 +1217,7 @@ function Invoke-Rollback {
     }
 
     $restoreVerified = Test-RestoredState $state $failures
+    # 任何一项恢复失败都保留快照并返回 2，方便再次处理。全部成功才会删除快照。
     if ($failures.Count -gt 0 -or -not $restoreVerified) {
         Write-Err2 ("Rollback completed with {0} failure(s) (verified={1}); snapshot PRESERVED at: {2}" -f $failures.Count, $restoreVerified, $StatePath)
         foreach ($f in $failures) {
@@ -1166,6 +1231,7 @@ function Invoke-Rollback {
     Write-Ok 'rollback complete'
 }
 
+# 主入口：status 和 -DryRun 可以用普通权限运行；实际 apply / rollback 需要管理员权限并加锁。
 # ---------------------------------------------------------------- main
 
 $lockHandle = $null

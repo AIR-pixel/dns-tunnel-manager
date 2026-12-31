@@ -3,6 +3,24 @@
 """
 resolver_bench.py -- 并发 DNS Resolver 测速与自动优选（纯 Python 标准库）
 
+【这个文件是干什么的】
+    给一组候选 DNS 解析器（Resolver）分别发几次真实的 DNS 查询，记录响应时间和成功率，
+    排出“最快且可用”的那个。GUI 的「优选 Resolver」按钮和命令行都调用这里。
+
+【为什么 DNS 隧道要挑 Resolver】
+    隧道数据是装在 DNS 查询/应答里的，每一个数据包都要经过你指定的 Resolver 转发。
+    Resolver 慢、丢包或拒绝转发，隧道就会慢甚至不通。不同网络（校园网、家里、手机热点）
+    下最快的 Resolver 往往不同，所以换网络后建议重新优选一次。
+
+【为什么检查 EDNS0】
+    传统 DNS 的 UDP 响应上限是 512 字节。EDNS0 允许客户端声明自己能接收更大的 UDP 响应，
+    DNS 隧道靠这一点在每个应答里带回更多数据。如果 Resolver 不支持 EDNS0，
+    下行数据会被截断或改走 TCP，速度明显下降，所以排序时优先选支持 EDNS0 的。
+
+【注意】
+    这里测的是“直接向该 Resolver 发普通 DNS 查询”的速度和支持情况，
+    并不等于隧道实际速度；它是一个快速筛选手段。
+
 功能：
   1. 纯标准库构造/解析 RFC 1035 UDP DNS 查询包，支持 A / NS / TXT 记录类型。
   2. 支持附加 EDNS0 OPT 伪记录（RFC 6891），实测上游 Resolver 是否支持大 UDP 载荷
@@ -32,6 +50,8 @@ import time
 from typing import Optional
 
 # 仅使用公开通用 DNS Resolver 作为默认候选列表，不含任何个人或内网地址。
+# 默认候选列表。想加入校园网分配给你的 DNS 或其它解析器，可以命令行用 --resolvers 指定；
+# GUI 按钮固定测这里的列表，另外会把你当前使用的 resolver 也加进去一起比较。
 DEFAULT_RESOLVERS = (
     "8.8.8.8:53",
     "1.1.1.1:53",
@@ -41,6 +61,7 @@ DEFAULT_RESOLVERS = (
     "4.2.2.2:53",
 )
 
+# 支持的查询类型。默认用 TXT，因为 DNS 隧道常用 TXT 这类能携带较多数据的记录。
 QTYPE_MAP = {
     "A": 1,
     "NS": 2,
@@ -122,6 +143,7 @@ def parse_resolver(spec):
     return host, port, normalized
 
 
+# DNS 域名编码：每一段前面写一个长度字节，最后以 0 结束。例如 www.a.com -> 3www 1a 3com 0。
 def encode_qname(domain):
     """将域名编码为 RFC 1035 标签序列。"""
     name = str(domain).strip().rstrip(".")
@@ -152,12 +174,14 @@ def build_dns_query(domain, qtype="TXT", tx_id=None, edns0=True, edns0_payload=1
         tx_id = random.randint(0, 0xFFFF)
     tx_id = int(tx_id) & 0xFFFF
 
+    # RD=1 表示请求 Resolver 帮我们递归查询到底，普通客户端查询都这样设置。
     flags = 0x0100  # RD=1 (Recursion Desired)
     arcount = 1 if edns0 else 0
     header = struct.pack("!HHHHHH", tx_id, flags, 1, 0, 0, arcount)
     question = encode_qname(domain) + struct.pack("!HH", qtype_num, 1)  # IN class = 1
 
     if edns0:
+        # 声明可接收的 UDP 大小，限制在 512..4096；默认 1232 是兼顾不分片的常用值。
         udp_size = max(512, min(int(edns0_payload), 4096))
         # OPT RR: NAME=0x00 (root), TYPE=41, CLASS=udp_payload_size, TTL=0, RDLEN=0
         opt_rr = b"\x00" + struct.pack("!HHIH", OPT_RECORD_TYPE, udp_size, 0, 0)
@@ -174,6 +198,8 @@ def _skip_dns_name(data, offset):
         length = data[pos]
         if length == 0:
             return pos + 1
+        # DNS 响应里重复出现的域名会用“压缩指针”（前两位为 11）指向前面出现过的位置，
+        # 遇到指针说明这个名字到此结束，跳过 2 字节即可。
         if (length & 0xC0) == 0xC0:
             if pos + 1 >= n:
                 raise ValueError("truncated compression pointer")
@@ -193,6 +219,7 @@ def parse_dns_response(data, expected_tx_id=None):
         raise ValueError("DNS response too short (%d bytes)" % len(data or b""))
 
     tx_id, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", data[:12])
+    # 核对事务 ID：防止把别人的响应或伪造的响应误当成我们这次查询的结果。
     if expected_tx_id is not None and tx_id != (int(expected_tx_id) & 0xFFFF):
         raise ValueError("transaction ID mismatch: got %d expected %d" % (tx_id, expected_tx_id))
 
@@ -254,6 +281,7 @@ def parse_dns_response(data, expected_tx_id=None):
     }
 
 
+# 发一个 UDP 包并等待响应，返回 (响应内容, 耗时毫秒)。地址含冒号时按 IPv6 处理。
 def _udp_exchange(host, port, packet, timeout):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_DGRAM)
@@ -327,6 +355,8 @@ def probe_resolver(resolver, domain="example.com", qtype="TXT", attempts=3,
     )
 
 
+# 排序规则（依次比较）：可用的优先 -> 支持 EDNS0 的优先 -> 成功率高的优先 ->
+# 中位延迟低的优先 -> 最小延迟低的优先。用中位数而不是平均值，减少偶发慢查询的影响。
 def _rank_key(result, prefer_edns0=True):
     return (
         0 if result.ok else 1,
@@ -433,6 +463,7 @@ def build_arg_parser():
     return ap
 
 
+# 命令行入口。退出码：0 = 找到可用 Resolver；2 = 一个都不可用；1 = 参数错误。
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     candidates = [x.strip() for x in args.resolvers.split(",") if x.strip()]

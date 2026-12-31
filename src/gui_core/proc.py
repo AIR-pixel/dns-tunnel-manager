@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
 """进程启动、状态查询与只读诊断。
 
+【这个文件是干什么的】
+    所有“和操作系统进程打交道”的公共函数都放在这里：
+    - popen / run_hidden：启动子进程，并在 Windows 上隐藏黑色控制台窗口；
+    - 查询进程：用 tasklist / PowerShell 查某个程序是否在运行，结果分三态；
+    - 残留诊断：找出看起来像隧道组件的进程，但只报告、不自动结束；
+    - TUN 清理：调用 src/scripts/stop-tun.ps1，并检查是否管理员权限。
+
+【为什么这么保守】
+    以前的版本会按进程名（例如 slipstream-client.exe）全局结束进程，
+    但这可能误杀你同时开着的另一份实例或别的软件。现在只结束“本实例自己启动并记录下来的”
+    进程；来源不明的进程只在日志里提示，由你自己决定要不要在任务管理器里结束。
+
 资源所有权原则：
 - 仅终止当前实例明确持有或登记的 PID；
 - 不按全局映像名、命令行子串或端口自动清扫未确认归属的进程；
@@ -27,6 +39,8 @@ CMDLINE_NEEDLES = (
 PYTHON_NAMES = ("python.exe", "pythonw.exe", "python", "pythonw")
 
 
+# 三态的意义：查询命令本身失败（超时、权限不足）时，不能当成“不存在”，
+# 否则可能在状态不明的情况下做清理。UNKNOWN 一律按“不确定”处理，不做破坏性操作。
 class ResourceState:
     """外部系统资源查询三态结果，避免把查询失败误判为资源不存在。"""
 
@@ -35,6 +49,7 @@ class ResourceState:
     UNKNOWN = "unknown"
 
 
+# 归属：OWNED = 本 GUI 实例启动的；FOREIGN = 存在但不是本实例启动的（不去动它）。
 class Ownership:
     """资源归属语义，与存在性（ResourceState）严格分离。"""
 
@@ -54,12 +69,15 @@ def confirmed_exited(proc):
         return False
 
 
+# Windows 下给子进程加上“不创建窗口”的参数；其他系统不需要。
 def _hidden_kwargs():
     if not IS_WIN:
         return {}
     return {"creationflags": CREATE_NO_WINDOW, "startupinfo": STARTUPINFO}
 
 
+# 子进程日志写到 src/_logs/（例如 client-7001.log）。隧道连不上时先看这里的日志。
+# src/_logs/ 已被 .gitignore 忽略，不会被提交。
 def _log_dir():
     """日志目录：优先 src/_logs/，失败则退回临时目录。"""
     for base in (CLIENT_DIR, tempfile.gettempdir()):
@@ -114,6 +132,7 @@ def popen(cmd, log=None, **kw):
                 pass
 
 
+# 运行一个短命令并等待结束、拿到输出（如 tasklist、netstat、powershell），同样隐藏窗口。
 def run_hidden(cmd, timeout, text=False):
     kw = {"capture_output": True, "timeout": timeout}
     if text:
@@ -165,6 +184,8 @@ def pids_by_images_state(image_names, timeout=6):
     return (ResourceState.PRESENT, found) if found else (ResourceState.ABSENT, [])
 
 
+# 为什么记录启动时间：Windows 会重复使用 PID。旧的 sing-box 退出后，同一个 PID 可能被
+# 别的进程占用。PID + 启动时间一起比对，才能确认“现在这个进程就是当时启动的那个”。
 def get_process_start_time_iso(pid, timeout=5):
     """在 Windows 上查询指定 PID 的进程启动时间（UTC ISO-8601）；失败或非 Windows 返回 None。"""
     if not IS_WIN or isinstance(pid, bool):
@@ -213,6 +234,7 @@ def parse_tasklist_csv_strict(text, image_name=None):
             continue
         low = line.lower()
         if (low.startswith("info:") and "no tasks" in low) or (
+            # 兼容中文 Windows：tasklist 没有匹配进程时输出“信息: 没有运行的任务匹配指定标准。”
             line.startswith("信息:") and "没有运行" in line
         ):
             continue
@@ -257,11 +279,13 @@ def parse_tasklist_csv(text, image_name=None):
     return pids
 
 
+# 保留函数名以兼容旧调用，但永远返回 False，不做任何事。
 def kill_image(image_name, timeout=8):
     """已停用按全局映像名强杀，防止误伤同机其他实例或软件。"""
     return False
 
 
+# Windows 用 taskkill /F /PID 强制结束；Linux/macOS 发 SIGTERM（主要用于跑测试）。
 def kill_pid(pid, timeout=5):
     """按明确归属的 PID 终止进程。当前进程和非法 PID 直接拒绝。"""
     if isinstance(pid, bool):
@@ -340,6 +364,8 @@ def is_leftover_candidate(pid, name, cmdline, current_pid=None):
     return False
 
 
+# 通过 PowerShell 的 Get-CimInstance 拿到每个进程的 PID、名称和完整命令行，
+# 这样才能区分“python 在跑聚合器”和“python 在跑别的东西”。
 def _cim_processes():
     """Win32_Process -> [(pid, name, cmdline), ...]。失败返回 None。"""
     if not IS_WIN:
@@ -447,6 +473,7 @@ def sweep_leftovers(log=None, processes=None, current_pid=None, kill_fn=None,
     return killed
 
 
+# 单引号要写成两个单引号（''），这是 PowerShell 字符串里的转义写法，防止路径里有引号导致命令出错。
 def tun_adapter_cleanup_ps(stop_tun=None, state_path=None, expected_gen=None, expected_instance_id=None):
     """生成 TUN 清理/诊断的 PowerShell 命令片段。
 
@@ -515,6 +542,7 @@ def run_stop_tun(elevated_runas=None, timeout=20, state_path=None, expected_gen=
         return False
 
 
+# TUN 模式需要创建虚拟网卡、改路由，所以必须管理员权限。普通权限启动时这里返回 False。
 def is_admin():
     try:
         import ctypes
@@ -523,6 +551,7 @@ def is_admin():
         return False
 
 
+# 通过 ShellExecuteW 的 runas 动词触发 UAC 提权。当前版本的 TUN 流程不再用它拉起独立实例。
 def runas(cmd_args):
     """以管理员启动（触发 UAC）。返回 True 表示已发起（不代表命令已成功结束）。"""
     try:

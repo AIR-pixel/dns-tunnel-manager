@@ -1,4 +1,12 @@
 ﻿#Requires -Version 5.1
+# 【这个文件是干什么的】关闭本项目管理器登记过的那一个 sing-box 进程，然后只读检查当前网络状态。
+# 通常由 GUI 或 tun_guard.py 自动调用。TUN 异常残留时，可以在管理员 PowerShell 里手动运行。
+# 【手动运行前】先打开 src\_logs\.tun_state.json，读取 generation 和 instance_id，然后运行：
+#     powershell -NoProfile -ExecutionPolicy Bypass -File src\scripts\stop-tun.ps1 -ExpectedGeneration <代际号> -ExpectedInstanceId <instance_id>
+# 【为什么要核对这么多项】Windows 会重复使用 PID，你也可能同时开着自己的其他 sing-box 或 VPN。
+# 只结束身份完全匹配的进程，可以避免误关别的软件。
+# 【注意】本脚本成功后只结束进程并做诊断，不会删除状态文件；删除状态文件由调用它的 Python 代码负责。
+# 保存本文件时必须保留 UTF-8 BOM：Windows PowerShell 5.1 没有 BOM 时会按系统默认编码读取，中文会乱码。
 # stop-tun.ps1 -- Ownership-verified TUN process stop & read-only network diagnostics.
 # Run from an elevated (Administrator) PowerShell.
 #
@@ -24,18 +32,22 @@
 
 [CmdletBinding(PositionalBinding = $false)]
 param(
+    # StatePath 留空时使用 src\_logs\.tun_state.json。下面的 ExpectedGeneration 和 ExpectedInstanceId 必须填写。
     [string]$StatePath = '',
     [int]$ExpectedGeneration = 0,
     [string]$ExpectedInstanceId = '',
+    # TunOnly 和旧参数 --tun-only 只是兼容旧调用，无论加不加，脚本都只处理登记过的 TUN 实例。
     [switch]$TunOnly,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
 )
 
+# 让所有错误都变成可捕获的异常，避免出错后还继续往下执行。
 $ErrorActionPreference = 'Stop'
 
 # This script lives in src/scripts/; runtime files live in src/.
 $scriptDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# 从本脚本文件（src\scripts\stop-tun.ps1）向上找两层，得到 src\。运行日志写到 src\.stop-tun.log，排查时先看这个文件。
 $logPath = Join-Path $scriptDir '.stop-tun.log'
 if (-not $StatePath) {
     $StatePath = Join-Path (Join-Path $scriptDir '_logs') '.tun_state.json'
@@ -43,6 +55,7 @@ if (-not $StatePath) {
 $lockPath = "$StatePath.lock"
 $tunOnlyEffective = [bool]$TunOnly -or ($ExtraArgs -contains '--tun-only')
 
+# 同时把信息显示在屏幕上并追加写入日志文件。
 function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Msg
@@ -54,6 +67,7 @@ function Write-Log {
     }
 }
 
+# 检查值是不是严格的正整数。拒绝布尔值和字符串，防止 PowerShell 自动类型转换让错误数据通过检查。
 function Test-StrictPositiveInt {
     param($Value)
     if ($null -eq $Value) { return $false }
@@ -67,6 +81,7 @@ function Test-StrictPositiveInt {
     return $false
 }
 
+# 检查 instance_id 是否为标准 UUID 格式，规则与 tun_guard.py 一致。
 function Test-StrictUuid {
     param($Value)
     if ($null -eq $Value -or -not ($Value -is [string])) { return $false }
@@ -78,12 +93,14 @@ function Test-StrictUuid {
     return [Guid]::TryParse($s, [ref]$g)
 }
 
+# 检查当前 PowerShell 是否以管理员身份运行。
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# 获取与 Python 共用的跨进程锁，最多等 5 秒。FileShare.None 表示独占打开，其他进程同时打开会失败。
 function Enter-TunStateLock {
     param([string]$Path, [int]$TimeoutMs = 5000)
     $parent = Split-Path -Parent $Path
@@ -117,6 +134,7 @@ function Enter-TunStateLock {
     }
 }
 
+# 关闭文件句柄即释放锁。
 function Exit-TunStateLock {
     param($Handle, [string]$Path)
     if ($null -ne $Handle) {
@@ -128,6 +146,8 @@ function Exit-TunStateLock {
     }
 }
 
+# 查询进程，返回三种状态：PRESENT 存在、ABSENT 确定不存在、UNKNOWN 查询失败。
+# 只有明确的“找不到进程”错误才算 ABSENT。
 function Get-ProcessByIdTriState {
     param([int]$Id)
     try {
@@ -151,6 +171,7 @@ function Get-ProcessByIdTriState {
     }
 }
 
+# 把记录的启动时间统一转换成 UTC。不同版本的 PowerShell 解析 JSON 时，可能把时间字符串自动转成日期对象，所以几种类型都要处理。
 function ConvertTo-UtcDateTimeOffset {
     param($Raw)
     if ($null -eq $Raw) { return $null }
@@ -172,6 +193,7 @@ function ConvertTo-UtcDateTimeOffset {
     return $null
 }
 
+# 比较记录的启动时间和当前进程的启动时间，允许 2 秒误差。不匹配说明这个 PID 已经被别的进程占用。
 function Test-ProcessStartTimeMatches {
     param($Proc, $ExpectedRaw)
     if ($null -eq $ExpectedRaw -or ("$ExpectedRaw".Trim() -eq '')) {
@@ -200,6 +222,7 @@ function Test-ProcessStartTimeMatches {
     }
 }
 
+# 结束管理员权限的 sing-box 需要同样的管理员权限，所以先检查，权限不足直接退出。
 # ---- admin guard ----
 if (-not (Test-IsAdmin)) {
     $msg = @(
@@ -216,6 +239,7 @@ if (-not (Test-IsAdmin)) {
     exit 5
 }
 
+# 调用方必须说明要清理哪一次启动的 TUN，不能只凭状态文件就自动清理。
 # ---- caller ownership parameter pre-check ----
 if (-not (Test-StrictPositiveInt $ExpectedGeneration) -or -not (Test-StrictUuid $ExpectedInstanceId)) {
     Write-Log 'missing or invalid -ExpectedGeneration / -ExpectedInstanceId (canonical UUID required); refusing destructive cleanup (fail-closed)' 'ERROR'
@@ -223,6 +247,7 @@ if (-not (Test-StrictPositiveInt $ExpectedGeneration) -or -not (Test-StrictUuid 
 }
 $ExpectedInstanceId = $ExpectedInstanceId.Trim().ToLowerInvariant()
 
+# 先确认后面要用的网络诊断命令都存在，缺少时在动任何进程之前退出。
 # ---- command availability pre-check ----
 $requiredCmds = @(
     'Get-NetAdapter',
@@ -256,6 +281,7 @@ try {
         exit 10
     }
 
+    # 在锁内读取状态文件。文件缺失、损坏或版本不对时返回 10，不做清理。保留文件并查看日志。
     # ---- 1. Load & strictly validate ownership state (fail-closed) ----
     if (-not (Test-Path -LiteralPath $StatePath)) {
         Write-Log ("state file not found at {0}; refusing destructive cleanup (fail-closed)" -f $StatePath) 'ERROR'
@@ -297,12 +323,14 @@ try {
         exit 10
     }
 
+    # 两项都必须一致。每个 GUI 进程的代际号都从 1 开始，单靠代际号可能重复，所以还要比较随机生成的 instance_id。
     # Verify caller's expected generation AND instance_id against state file
     if (([int]$state.generation -ne $ExpectedGeneration) -or ($state.instance_id.Trim().ToLowerInvariant() -ne $ExpectedInstanceId)) {
         Write-Log ("ownership mismatch: state(gen={0}, inst={1}) != expected(gen={2}, inst={3}); refusing termination" -f $state.generation, $state.instance_id, $ExpectedGeneration, $ExpectedInstanceId) 'WARN'
         exit 3
     }
 
+    # status 还是 starting，说明上次在 sing-box 启动过程中就中断了，当时没能记下完整身份，需要人工检查。
     # ---- 2. Stop ONLY verified sing-box PID from state (never global kill by image/port) ----
     $hasRecordedStart = ($stateProps -contains 'process_start_time' -and $null -ne $state.process_start_time -and ("$($state.process_start_time)".Trim() -ne ''))
     if ("$($state.status)" -ne 'running') {
@@ -342,6 +370,7 @@ try {
                 } else {
                     try {
                         Write-Log ("stopping owned sing-box process PID {0}" -f $ownedPid)
+                        # 这是本脚本唯一会结束进程的地方。结束后等 0.5 秒再查一次，确认进程确实退出。
                         Stop-Process -Id $ownedPid -Force -ErrorAction Stop
                         Start-Sleep -Milliseconds 500
                         $afterQ = Get-ProcessByIdTriState -Id $ownedPid
@@ -370,10 +399,12 @@ try {
         $ownershipUnverified = $true
     }
 
+    # 以下全部是只读诊断。如果关闭后仍然上不了网，请根据这里的日志手动检查网卡、路由、DNS 和代理设置。
     # ---- 3. Read-only network diagnostics (adapters, routes, DNS, system proxy are NOT modified) ----
     Write-Log 'adapters, routes, DNS, and system proxy (WinINET / WinHTTP / user env) are NOT modified by this experimental script (read-only diagnostics below)'
 
     try {
+        # 这里查找的是 sing-box TUN 示例配置中 172.19.0.1/30 对应的网段。如果你改了 TUN 的 address，记得同步改这里的匹配条件。
         $tunDns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
             $_.ServerAddresses | Where-Object { $_ -match '^172\.19\.0\.' }
         })
@@ -410,6 +441,7 @@ try {
         }
         $knownCandidates = @()
         $unknownCandidates = @()
+        # 默认路由的优先级看“路由跃点 + 接口跃点”，总数越小越优先。这里只是列出候选，不代表网络一定能通。
         foreach ($rt in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction Stop)) {
             $idx = [int]$rt.InterfaceIndex
             if ($ifMetrics.ContainsKey($idx)) {
@@ -459,6 +491,7 @@ try {
 
     Write-Log '==== stop-tun done ===='
 
+    # 有执行失败时返回 2；身份无法确认返回 3；全部正常返回 0。无论哪种情况，finally 都会释放锁。
     if ($failures.Count -gt 0) {
         Write-Log ("completed with {0} failure(s)" -f $failures.Count) 'ERROR'
         $exitCode = 2

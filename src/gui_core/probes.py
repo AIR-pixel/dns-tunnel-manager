@@ -1,5 +1,26 @@
 # -*- coding: utf-8 -*-
-"""端口、SOCKS5、逐路吞吐探针。逐路探测并行，避免 4 路串行把监控卡到约 4 倍超时。"""
+"""端口、SOCKS5、逐路吞吐探针。逐路探测并行，避免 4 路串行把监控卡到约 4 倍超时。
+
+【这个文件是干什么的】
+    回答一个问题：“隧道现在到底通不通？” 提供由浅到深的几种检查：
+      1. port_listening  本地端口有没有程序在监听（最浅，只能说明进程活着）
+      2. socks_ok        端口能不能完成 SOCKS5 握手（说明它确实是个 SOCKS5 服务）
+      3. http_via_socks  经 SOCKS5 真正访问一个网站并拿到数据（最可靠，“真出网”）
+      4. probe_all_routes 绕开聚合器，逐条检查每一路隧道有没有卡死
+    GUI 的状态栏和自动重连就是根据这些结果决定的。
+
+【为什么要分三层】
+    DNS 隧道经常出现“假死”：进程没退出、端口还开着、SOCKS5 握手也能成功，
+    但数据发出去以后永远回不来。只看端口会误以为一切正常，所以必须真正穿过隧道取一次数据。
+
+【为什么 DNS 隧道能在校园网门户认证前工作（背景）】
+    校园网/酒店 Wi-Fi 的 Captive Portal 在你登录前通常会拦截网页（HTTP/HTTPS），
+    但为了让设备能解析登录页域名，往往仍放行 DNS（UDP 53）查询。
+    DNS 隧道把要传输的数据编码进“对某个特定子域名的 DNS 查询”里，
+    查询会被网络的 DNS 解析器转发到该域名的权威服务器（也就是你的隧道服务端），
+    服务端再把响应数据塞回 DNS 应答里。于是数据借 DNS 这条仍被放行的通道进出。
+    代价是速度慢、延迟高，所以本项目同时开多条隧道并用聚合器合并。
+"""
 import socket
 import struct
 import time
@@ -11,6 +32,7 @@ from gui_core.config import (
 from gui_core.proc import run_hidden
 
 
+# 第 1 层：尝试 TCP 连接 127.0.0.1:port，连上就说明有程序在监听。只检查本机，不经过隧道。
 def port_listening(port, timeout=0.3):
     s = socket.socket()
     s.settimeout(timeout)
@@ -22,6 +44,8 @@ def port_listening(port, timeout=0.3):
         s.close()
 
 
+# 第 2 层：SOCKS5 握手。发送 05 01 00（版本 5、1 种认证方式、无需认证），
+# 对方回 05 00（选择了无需认证）才算是正常的 SOCKS5 服务。
 def socks_ok(port, timeout=1.5):
     s = socket.socket()
     try:
@@ -38,6 +62,8 @@ def socks_ok(port, timeout=1.5):
             pass
 
 
+# 第 3 层：真出网探测。返回 (是否成功, 总耗时毫秒)。
+# 目标由 config.json 的 probe_host / probe_path 决定。
 def http_via_socks(port, timeout=5.0):
     """穿隧道取数据。返回 (ok, ms)。"""
     started = time.time()
@@ -47,6 +73,7 @@ def http_via_socks(port, timeout=5.0):
         s.settimeout(timeout)
         s.connect(("127.0.0.1", port))
 
+        # 精确读取 n 个字节：SOCKS5 应答长度不固定，必须按字段长度读，读不够就等到超时。
         def rx(n):
             buf = b""
             while len(buf) < n:
@@ -64,8 +91,12 @@ def http_via_socks(port, timeout=5.0):
         if rx(2) != b"\x05\x00":
             return (False, 0)
         h = PROBE_HOST.encode()
+        # SOCKS5 CONNECT 请求：05 01 00（连接） 03（目标是域名） + 域名长度 + 域名 + 端口 80。
+        # 用域名而不是 IP，是为了让解析也走隧道，避免本地 DNS 泄露或被门户劫持。
         s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h +
                   struct.pack(">H", 80))
+        # 读应答前 4 字节：第 2 字节是结果码，0 表示连接成功；第 4 字节是返回地址类型，
+        # 决定后面还要再读多少字节（IPv4 6 字节、域名 1+长度+2、IPv6 18 字节）。
         hd = rx(4)
         if hd[1] != 0:
             return (False, 0)
@@ -89,6 +120,8 @@ def http_via_socks(port, timeout=5.0):
             pass
 
 
+# 统计本机有多少条 ESTABLISHED 连接的本地端口是 port，用于 GUI 状态栏显示“连接数”。
+# 依赖 Windows 的 netstat 输出格式；失败时返回 0，只影响显示，不影响隧道。
 def count_conns(port):
     try:
         kw_cmd = ["netstat", "-ano", "-p", "TCP"]
@@ -108,6 +141,8 @@ def count_conns(port):
     return n
 
 
+# 对“某一条”隧道客户端端口做探测，返回 (是否正常, KB/s, 首字节毫秒)。
+# 目标由 config.json 的 route_probe_host / route_probe_path 决定。
 def route_throughput(port, timeout=8.0, host=None, path=None):
     """经指定 SOCKS5 端口发一个 HTTP 请求，返回 (ok, kbps, ms)。
 
@@ -163,6 +198,7 @@ def route_throughput(port, timeout=8.0, host=None, path=None):
                    "User-Agent: probe/1.0\r\nConnection: close\r\n\r\n"
                    % (path, host)).encode())
 
+        # 等待首字节时最多等 3 秒；收到首字节后，剩余数据只再等很短时间，避免探测拖慢监控。
         # 首字节等待必须给到阈值长度（THR_MAX_FIRST_BYTE_MS）。
         # 拿到首字节之后收余下数据才用短超时。
         got = 0
@@ -187,6 +223,7 @@ def route_throughput(port, timeout=8.0, host=None, path=None):
             if first_at is None:
                 first_at = time.time()
             got += len(d)
+            # 收到 2KB 或首字节后过了 0.5 秒就停止接收，探测只需要确认“有数据回来”。
             if got >= 2048 or (first_at and time.time() - first_at > 0.5):
                 break
 
@@ -208,6 +245,7 @@ def route_throughput(port, timeout=8.0, host=None, path=None):
             pass
 
 
+# 探测单个端口：没监听 -> “未监听”；监听了但首字节超时 -> “卡死”；否则显示速度。
 def _probe_one(port, timeout):
     if not port_listening(port):
         return port, ("未监听", 0.0), True

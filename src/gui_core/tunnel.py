@@ -1,5 +1,21 @@
 # -*- coding: utf-8 -*-
 """多路 Slipstream 隧道生命周期管理，内置代际防误杀（GenerationGuard）与动态 Resolver。"""
+# 【这个文件是干什么的】
+#     Tunnel 类负责“启动 / 停止 / 重建”一整套隧道：
+#       1. 启动 N 个 slipstream-client.exe，分别监听 127.0.0.1:7001、7002 …（每条一个 SOCKS5 口）；
+#       2. 启动 socks_aggregator.py，在 7000 汇总这些口；
+#       3. 启动 http_bridge.py，在 8080 提供 HTTP 代理。
+#     停止时依次结束本实例启动的隧道客户端、聚合器和 HTTP 桥。
+#
+# 【为什么要开多条】
+#     单条 DNS 隧道带宽小、抖动大。多开几条并行，再由聚合器把连接分摊到各条上，
+#     总吞吐能叠加，某一条出问题时其他条还能继续工作。
+#
+# 【什么是“代际”】
+#     每次启动、停止、重建都让代际号 +1。后台监控发现异常后安排的“自动重建”，
+#     执行前会检查代际号是否还是当初那个；如果你在这期间手动点了停止或重建，
+#     代际号已经变了，旧的自动重建就会被放弃，不会把你刚停掉的隧道又拉起来。
+
 import os
 import sys
 import threading
@@ -41,6 +57,8 @@ class GenerationGuard:
 
 
 class Tunnel:
+    # log 是 GUI 传进来的日志函数；resolver 为空时使用 config.json 里的 resolver。
+    # clients 保存 [(端口, 子进程对象), ...]，停止时只处理这里登记的进程。
     def __init__(self, log, resolver=None):
         self.log = log
         self.clients = []
@@ -64,6 +82,8 @@ class Tunnel:
     def resolver(self):
         return self._resolver if self._resolver else RESOLVER
 
+    # GUI「优选 Resolver」测速后调用这里。只改内存里的值，不会写回 config.json；
+    # 已经在运行的客户端不会切换，需要点「重建」才会用新的 Resolver 重新启动。
     def set_resolver(self, resolver):
         val = str(resolver).strip()
         if not val:
@@ -72,9 +92,17 @@ class Tunnel:
             self._resolver = val
         return val
 
+    # 启动一条 slipstream-client。命令行参数含义：
+    #   --tcp-listen-host/--tcp-listen-port  在本机哪个地址端口提供 SOCKS5 入口
+    #   --resolver                           DNS 查询发给哪个解析器（config.json 的 resolver）
+    #   --domain                             隧道域名（config.json 的 domain）
+    #   --cert                               服务端证书 slipstream-cert.pem
+    #   --congestion-control                 拥塞控制算法（config.json 的 congestion）
+    # 日志写到 src/_logs/client-<端口>.log，连不上时先看对应端口的日志。
     def _start_client(self, port):
         env = dict(os.environ)
         # info 才能看到握手、路径刷新、拥塞窗口。
+        # slipstream 是 Rust 写的，RUST_LOG=info 让它输出握手、路径刷新等日志；NO_COLOR 去掉颜色字符，日志文件更易读。
         env["RUST_LOG"] = "info"
         env["NO_COLOR"] = "1"
         return popen([CLIENT_EXE,
@@ -109,18 +137,21 @@ class Tunnel:
             if expected_gen is not None and not self.guard.is_current(expected_gen):
                 return False, "操作已跳过（代际已更新）"
 
+            # 如果你忘了放 slipstream-client.exe 或证书，这里会直接报错，不会先把正在跑的隧道停掉。
             # 无副作用的前置条件校验放在 _stop_locked() 之前，避免非法启动请求误停正在运行的隧道
             if not os.path.exists(CLIENT_EXE):
                 return False, "找不到 slipstream-client.exe"
             if not os.path.exists(CERT_FILE):
                 return False, "找不到 slipstream-cert.pem"
 
+            # 推进代际号：从这一刻起，之前安排的旧自动重建/旧探针结果都算过期。
             self.guard.next_generation()
             if not self._stop_locked():
                 return False, "旧子进程未确认退出；已保留句柄记录，拒绝启动新实例"
 
             prog("start", "启动 %d 条隧道 (%s)" % (n, self.resolver))
 
+            # 逐个启动 n 条客户端，端口依次为 client_base、client_base+1 …
             for i in range(n):
                 port = CLIENT_BASE + i
                 try:
@@ -132,6 +163,8 @@ class Tunnel:
             if not self.clients:
                 return False, "所有客户端启动失败"
 
+            # 等待各客户端端口开始监听（最多 CLIENT_LISTEN_WAIT 秒）。注意：端口监听只代表进程起来了，
+            # 不代表隧道已经连通；是否真的能出网由监控线程的真出网探测判断。
             deadline = time.time() + CLIENT_LISTEN_WAIT
             while time.time() < deadline:
                 if all(port_listening(p) for p, _ in self.clients):
@@ -141,6 +174,8 @@ class Tunnel:
 
             ports = ",".join(str(p) for p, _ in self.clients)
             try:
+                # 用当前 Python 解释器（sys.executable）启动聚合器，把实际启动成功的客户端端口作为上游。
+                # --quiet 减少输出。
                 self.agg = popen([sys.executable, AGG_SCRIPT, "--upstreams", ports,
                                   "--listen", str(AGG_PORT), "--quiet"])
             except Exception as e:
@@ -155,6 +190,7 @@ class Tunnel:
 
             self.threads = len(self.clients)
 
+            # HTTP 桥是可选的：启动失败只记警告，不影响 SOCKS5 7000 的使用。
             if os.path.exists(BRIDGE_SCRIPT):
                 try:
                     self.bridge = popen([sys.executable, BRIDGE_SCRIPT,
@@ -173,6 +209,7 @@ class Tunnel:
             time.sleep(0.2)
         return False
 
+    # 先温和地 terminate，等 2 秒；还没退出再强制 kill，等 1 秒；最后确认是否真的退出了。
     def _terminate_proc(self, p):
         """尽力终止单个本实例子进程，返回 confirmed_exited(p)。"""
         if confirmed_exited(p):
@@ -224,6 +261,7 @@ class Tunnel:
         self.threads = len(self.clients)
         return not self.clients and self.agg is None and self.bridge is None
 
+    # 手动停止。返回 (是否全部确认退出, 说明文字)。
     def stop(self, quiet=False):
         with self._lock:
             self.guard.next_generation()

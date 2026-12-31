@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to dual_nic_config.json and replace adapter names / prefixes with your own. All IPs below are RFC 5737 documentation addresses.",
+  "_comment": "Copy to dual_nic_config.json and replace adapter names / prefixes with your own. All IPs below are RFC 5737 documentation addresses. 中文说明：复制为同目录 dual_nic_config.json 后修改。primary_adapter 是负责默认上网的主网卡，secondary_adapter 是副网卡，名称用 Get-NetAdapter 的 Name 列查看；跃点（metric）数值越小越优先，primary_metric 设为 null 表示不改主网卡；secondary_gateway 填副网卡网关，留空自动探测；route_metric 是新增路由的跃点；pinned_prefixes 填要走副网卡的 IPv4 地址或网段；remove_secondary_ipv6_default_route 保持 false。先运行 -Action status 和 -Action apply -DryRun，确认后再以管理员身份 apply；不用时运行 -Action rollback。",
   "primary_adapter": "Wi-Fi",
   "secondary_adapter": "Ethernet",
   "primary_metric": 10,

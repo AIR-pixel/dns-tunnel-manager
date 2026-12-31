@@ -1,6 +1,20 @@
 # -*- coding: utf-8 -*-
 """TUN 全局模式（实验性）。
 
+【这个文件是干什么的】
+    管理可选的“TUN 全局模式”：启动 sing-box 创建一个虚拟网卡，把系统里大部分程序的流量
+    都接管过来，再转给本机 7000 端口的 SOCKS5 聚合器，从而进入 DNS 隧道。
+
+【TUN 和普通代理模式的区别】
+    - 普通模式：只有你手动设置了代理（浏览器、系统代理）的程序才走隧道。
+    - TUN 模式：在系统网络层接管流量，不读代理设置的程序（游戏、命令行工具等）也会走隧道。
+    代价是要改系统路由，必须用管理员权限运行，出问题时影响面也更大，所以标记为实验性。
+
+【为什么要状态文件和看门狗】
+    TUN 改了系统网络。如果 GUI 被强制结束或崩溃，sing-box 可能残留，系统网络就会一直被接管。
+    所以启动时把 sing-box 的 PID、代际号、instance_id 写进 src/_logs/.tun_state.json，
+    并启动 tun_guard.py 盯着 GUI 进程；GUI 异常退出时由看门狗按状态文件核对身份后再清理。
+
 安全原则：
 - 仅在已提权（管理员）进程内管理单一受控生命周期，拒绝从普通权限窗口拉起无法接管的独立提权实例；
 - 仅当正式配置文件 src/singbox-tun-global.json 存在时才允许启动，绝不回退到示例配置；
@@ -32,6 +46,8 @@ from gui_core.proc import (
 from gui_core.tunnel import GenerationGuard
 
 try:
+    # 状态文件的读写函数来自 src/tun_guard.py。导入失败时提供一组“拒绝操作”的替代函数，
+    # 保证不会在缺少校验逻辑的情况下继续启动 TUN。
     from tun_guard import STATE as DEFAULT_STATE_PATH
     from tun_guard import (
         read_tun_state, should_cleanup_for_generation, tun_state_lock,
@@ -72,6 +88,9 @@ class Tun:
     def generation(self):
         return self.gen_guard.current
 
+    # 检查 TUN 需要的三个文件是否齐全，返回缺少的名字列表。
+    # 提示缺少“正式 TUN 配置”时：把 src/singbox-tun-global.example.json 复制为
+    # src/singbox-tun-global.json，并把里面的 203.0.113.10 换成你的真实地址。
     def ready_files(self):
         miss = []
         for name, p in (("sing-box", SINGBOX_EXE), ("正式 TUN 配置", TUN_CONF),
@@ -91,8 +110,11 @@ class Tun:
                 return False, str(e)
         return True, ""
 
+    # 开启 TUN。返回 (是否成功, 说明文字)。下面每一步失败都会尽量把已写入的状态清理干净。
     def on(self, socks_port=AGG_PORT):
         with self._lock:
+            # 普通权限直接拒绝，并明确告诉你没有改动系统网络。要用 TUN：关闭 GUI，
+            # 以管理员身份打开终端，运行 pythonw.exe src\tunnel_gui.py。
             if not is_admin():
                 return (
                     False,
@@ -107,6 +129,8 @@ class Tun:
             if miss:
                 return False, "缺少: " + ", ".join(miss)
 
+            # TUN 会把系统流量都导向 7000。如果隧道本身没通就开 TUN，会导致整台电脑上不了网，
+            # 所以先确认 7000 能完成 SOCKS5 握手。正确顺序：先「启动」隧道，再「开启 TUN」。
             # 隧道必须先通（SOCKS 握手，不只是端口开着）
             if not socks_ok(socks_port, timeout=2.0):
                 return False, "隧道未就绪，请先启动隧道"
@@ -118,6 +142,8 @@ class Tun:
 
             try:
                 with lock_ctx:
+                    # 状态文件已存在，说明上一次 TUN 可能没清理干净，或者另一个实例正在运行。
+                    # 这时拒绝覆盖，避免丢失上一次的记录。处理方法见 docs/CODE_WALKTHROUGH.md 的排查部分。
                     if os.path.exists(self.state_path):
                         existing = read_tun_state(self.state_path)
                         if existing is not None:
@@ -142,6 +168,8 @@ class Tun:
                             gen,
                             state_path=self.state_path,
                             instance_id=inst_id,
+                            # 先写 status=starting（此时还没有 PID）。万一在 sing-box 刚启动时程序崩溃，
+                            # 也能从状态文件看出“启动到一半”，清理脚本遇到 starting 状态不会盲目结束进程。
                             status="starting",
                             exe_path=SINGBOX_EXE,
                         )
@@ -150,18 +178,21 @@ class Tun:
 
                     self.log("启动 TUN ...")
                     try:
+                        # 启动 sing-box，使用正式配置 src/singbox-tun-global.json。
                         proc = popen([SINGBOX_EXE, "run", "-c", TUN_CONF])
                     except Exception as e:
                         rm_ok, rm_err = self._remove_state_if_matching(gen, inst_id)
                         extra = "" if rm_ok else "（清理状态文件失败: %s）" % rm_err
                         return False, "sing-box 启动失败: %s%s" % (e, extra)
 
+                    # 等 1.5 秒看 sing-box 是否立刻退出；配置写错或权限不足时它通常会马上退出。
                     time.sleep(1.5)
                     if confirmed_exited(proc):
                         rm_ok, rm_err = self._remove_state_if_matching(gen, inst_id)
                         extra = "" if rm_ok else "（清理状态文件失败: %s）" % rm_err
                         return False, "sing-box 立即退出（配置或权限问题）%s" % extra
 
+                    # 记录启动时间，用于以后识别 PID 是否被别的进程重复使用。
                     start_iso = get_process_start_time_iso(proc.pid)
                     try:
                         write_tun_generation(
@@ -196,6 +227,7 @@ class Tun:
             except TimeoutError as e:
                 return False, "等待 TUN 跨进程锁超时，已中止启动: %s" % e
 
+            # 看门狗参数：--parent 是 GUI 自己的 PID；--generation 和 --instance-id 标明这次启动的身份。
             # 释放跨进程锁后再启动看门狗，避免子进程竞争同一把锁
             guard_ok = True
             # 守护进程监听当前 GUI 进程 PID（仅当 GUI 异常崩溃退出时由看门狗接管最终状态提交，
@@ -220,6 +252,8 @@ class Tun:
             self.log("TUN 已启动 (PID %d, gen=%d, inst=%s)" % (self.proc.pid, gen, inst_id))
             return True, "TUN 已启动"
 
+    # 返回 (是否存在, 归属)。本实例持有的 sing-box 还活着 -> OWNED；
+    # 否则查系统里有没有 sing-box：有 -> FOREIGN（别人的，不动），没有 -> ABSENT，查不到 -> UNKNOWN。
     def state(self):
         """返回 (ResourceState, Ownership)，严格区分本实例、外部实例与查询未知。"""
         with self._lock:
@@ -272,6 +306,8 @@ class Tun:
             expected_instance_id=self.instance_id,
         )
 
+    # 关闭 TUN 的实际实现。顺序：核对状态文件归属 -> 结束本实例 sing-box -> 调 stop-tun.ps1 校验
+    # -> 再确认系统状态 -> 最后才删除状态文件。任何一步不确定都保留状态文件，方便事后人工检查。
     def off_elevated(self):
         """关闭本实例持有的 TUN，并运行受控的 stop-tun.ps1 --tun-only 校验。
 
@@ -310,6 +346,7 @@ class Tun:
                         if st_disk is None:
                             return False, "TUN 状态文件损坏或格式不受支持，已保留状态文件并拒绝自动清理"
                         if exp_gen is None or exp_inst is None:
+                            # GUI 重启后内存里没有上次的代际号和 instance_id，这时以磁盘上状态文件记录的为准。
                             # 允许重启后的管理员会话显式接管并校验磁盘有效状态
                             exp_gen = st_disk["generation"]
                             exp_inst = st_disk["instance_id"]

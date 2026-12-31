@@ -8,6 +8,8 @@ Windows 下的 DNS 隧道运行时与客户端管理器，配合外部二进制 
 
 [English](README_EN.md)
 
+想了解代码是怎么运行的、自己需要改哪里，请看 [代码导读与操作指南](docs/CODE_WALKTHROUGH.md)。
+
 ---
 
 ## 整体闭环架构

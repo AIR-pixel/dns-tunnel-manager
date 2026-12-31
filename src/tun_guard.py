@@ -15,6 +15,16 @@ tun_guard.py -- TUN 全局模式的看门狗与清理（跨进程锁 + 代际 + 
 
 用法：
     python tun_guard.py --parent 1234 --generation 1 --instance-id <uuid>
+【这个文件是干什么的】
+    TUN 全局模式的看门狗。GUI 开启 TUN 后会自动启动本脚本，它每 2 秒检查一次 GUI 进程是否还活着。
+    如果 GUI 崩溃或被强制结束，它会调用 src/scripts/stop-tun.ps1，只关闭属于这一次启动的 sing-box，
+    避免虚拟网卡一直接管系统流量。正常关闭 GUI 时由 GUI 自己先清理并删除状态文件，看门狗不会重复清理。
+    本文件还提供状态文件 src/_logs/.tun_state.json 的读写和跨进程锁，供 gui_core/tun.py 共用。
+
+【操作提示】
+    不要手动运行。TUN 出问题时先看 src/_logs/tun_guard.log 和 src/.stop-tun.log。
+    不要为了重新开始而直接删除 src/_logs/.tun_state.json，里面记录着需要关闭的进程身份。
+
 """
 from __future__ import annotations
 
@@ -49,6 +59,7 @@ try:
 except ImportError:
     import threading
 
+    # 找不到 gui_core.tunnel 时使用的后备实现，功能和 gui_core/tunnel.py 里的同名类相同。
     class GenerationGuard:
         def __init__(self, initial: int = 0) -> None:
             self._lock = threading.Lock()
@@ -78,6 +89,8 @@ class CleanupResult(str, Enum):
     STATE_UNAVAILABLE = "state_unavailable"
 
 
+# STATE 记录当前 TUN 实例的身份，LOG 是看门狗日志。
+# 如果修改状态文件格式或 STATE_VERSION，必须同步修改 src/scripts/stop-tun.ps1 的校验逻辑。
 STATE = os.path.join(HERE, "_logs", ".tun_state.json")
 LOG = os.path.join(HERE, "_logs", "tun_guard.log")
 IS_WIN = os.name == "nt"
@@ -85,6 +98,8 @@ STATE_VERSION = 2
 VALID_STATE_STATUSES = ("starting", "running")
 
 if IS_WIN:
+    # Windows 上直接用 ctypes 调用 kernel32 查询进程，不必每次启动一个 PowerShell。
+    # 先声明参数和返回类型，避免 64 位系统上句柄被截断。
     import msvcrt
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -96,6 +111,7 @@ else:
     import fcntl
 
 
+# 追加写日志。写日志失败不应导致看门狗退出，所以忽略写入错误。
 def log(msg: str) -> None:
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -118,6 +134,7 @@ def _parse_positive_int(val: Any) -> Optional[int]:
     return None
 
 
+# 只接受非空字符串，返回去掉首尾空白后的内容；其他情况返回 None。
 def _parse_nonempty_str(val: Any) -> Optional[str]:
     if type(val) is str:
         s = val.strip()
@@ -134,6 +151,9 @@ def _parse_uuid(val: Any) -> Optional[str]:
     return s.lower()
 
 
+# 锁文件 = 状态文件路径 + ".lock"，GUI、看门狗和 stop-tun.ps1 共用。
+# 磁盘上留着 .lock 文件是正常的，锁由操作系统管理，进程退出会自动释放。
+# 不要在程序运行时删除锁文件，否则两个进程可能锁住不同的文件，失去互斥作用。
 def state_lock_path(state_path: str = STATE) -> str:
     return os.path.abspath(state_path) + ".lock"
 
@@ -157,6 +177,7 @@ def tun_state_lock(state_path: str = STATE, timeout: float = 10.0) -> Iterator[s
             try:
                 if IS_WIN:
                     os.lseek(fd, 0, os.SEEK_SET)
+                    # 非阻塞尝试加锁，失败后每 0.05 秒重试，直到超时。
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -172,6 +193,7 @@ def tun_state_lock(state_path: str = STATE, timeout: float = 10.0) -> Iterator[s
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             os.ftruncate(fd, 0)
+            # 写入的 PID 和时间只供排查，不参与加锁判断。
             payload = ("pid=%d;at=%.3f\n" % (os.getpid(), time.time())).encode("utf-8")
             os.write(fd, payload)
         except OSError as e:
@@ -256,6 +278,8 @@ def write_tun_generation(
     parent = os.path.dirname(os.path.abspath(state_path))
     os.makedirs(parent, exist_ok=True)
     payload = json.dumps(body, ensure_ascii=False, allow_nan=False)
+    # 先在同一目录写临时文件，再用 os.replace 整体替换，其他进程不会读到写了一半的 JSON。
+    # 调用方需要自己先持有 tun_state_lock。
     fd, tmp_path = tempfile.mkstemp(prefix=".tun_state_", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -354,6 +378,8 @@ def pid_alive(pid: int) -> Optional[bool]:
         return None
     try:
         ctypes.set_last_error(0)
+        # 0x1000 = 查询有限进程信息，0x00100000 = 等待进程结束，只申请需要的最小权限。
+        # Windows 上不能用 os.kill(pid, 0) 检查存活，因为 Windows 版 Python 的 os.kill 会直接结束进程。
         h = _k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))
         if not h:
             err = ctypes.get_last_error()
@@ -375,6 +401,7 @@ def pid_alive(pid: int) -> Optional[bool]:
         return None
 
 
+# 中文说明：列出所有 sing-box 进程的 PID，查询失败返回 None。只有下面保留的 --watch-name 模式会用到。
 def find_singbox_pids() -> Optional[List[int]]:
     """Return PIDs of sing-box / sing_box processes, or None on query error."""
     if not IS_WIN:
@@ -394,6 +421,7 @@ def find_singbox_pids() -> Optional[List[int]]:
         return None
 
 
+# 检查当前进程是否有管理员权限，这里只用于写日志。
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -547,10 +575,15 @@ def watch_parent_until_exit(
             continue
         if alive is False:
             return False
+        # 查不到 GUI 的状态（例如权限不足）时，不能假设 GUI 已经退出，看门狗直接退出并保留 TUN 状态。
         # UNKNOWN (None) -> abort without cleanup
         return None
 
 
+# 看门狗入口。GUI 使用 --parent 模式，监视 GUI 的 PID。
+# --watch-name 是保留的另一种模式：等待 sing-box 出现，再等它消失。
+# 退出码：0 = 清理成功或无需继续；1 = 参数不对；2 = 清理未完成或无需清理；3 = 无法确认进程状态。
+# 正常关闭 GUI 后，看门狗发现状态文件已被删除，会以 2 退出，这是预期现象。
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parent", type=int, default=0)
